@@ -1,0 +1,5 @@
+/target
+*.ffdb
+*.ffdb.tmp
+*.sock
+.DS_Store
