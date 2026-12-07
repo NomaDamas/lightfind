@@ -1,0 +1,276 @@
+use clap::{Parser, Subcommand};
+use fastfind::daemon::{
+    default_socket_path, query_daemon_search, query_daemon_stats, run_watch_daemon, StatsResponse,
+};
+use fastfind::exclude::ExcludeRules;
+use fastfind::format::{write_database, MmapDatabase};
+use fastfind::query::{search_database, SearchHit, SearchRequest, SortKey};
+use fastfind::scanner::scan_roots;
+use rayon::prelude::*;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::Instant;
+
+#[derive(Parser)]
+#[command(name = "fastfind", version, about = "Zero-copy mmap trigram file-name search engine")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    Index {
+        #[arg(short = 'd', long = "db")]
+        db: PathBuf,
+        #[arg(short = 'i', long = "include", required = true)]
+        include: Vec<PathBuf>,
+        #[arg(long = "exclude-path")]
+        exclude_path: Vec<String>,
+        #[arg(long = "exclude-name")]
+        exclude_name: Vec<String>,
+        #[arg(long = "exclude-from")]
+        exclude_from: Option<PathBuf>,
+        #[arg(long = "exclude-hidden")]
+        exclude_hidden: bool,
+        #[arg(long = "no-default-excludes")]
+        no_default_excludes: bool,
+    },
+    Search {
+        #[arg(short = 'd', long = "db", required = true)]
+        db: Vec<PathBuf>,
+        #[arg(short = 's', long = "socket")]
+        socket: Option<PathBuf>,
+        #[arg(long = "no-daemon")]
+        no_daemon: bool,
+        #[arg(short = 'n', long = "limit", default_value_t = 100)]
+        limit: usize,
+        #[arg(long = "sort")]
+        sort: Option<String>,
+        #[arg(long = "desc")]
+        desc: bool,
+        #[arg(short = 'r', long = "regex")]
+        regex: bool,
+        #[arg(short = 'c', long = "case")]
+        match_case: bool,
+        #[arg(short = 'p', long = "path")]
+        match_path: bool,
+        #[arg(short = 'f', long = "files")]
+        files_only: bool,
+        #[arg(short = 'F', long = "folders")]
+        folders_only: bool,
+        #[arg(long = "scope")]
+        scope: Option<String>,
+        #[arg(short = 'j', long = "json")]
+        json: bool,
+        #[arg(long = "count")]
+        count: bool,
+        query: Vec<String>,
+    },
+    Watch {
+        #[arg(short = 'd', long = "db")]
+        db: PathBuf,
+        #[arg(short = 's', long = "socket")]
+        socket: Option<PathBuf>,
+        #[arg(long = "exclude-from")]
+        exclude_from: Option<PathBuf>,
+        #[arg(long = "exclude-hidden")]
+        exclude_hidden: bool,
+        #[arg(long = "quiet")]
+        quiet: bool,
+    },
+    Stats {
+        #[arg(short = 'd', long = "db")]
+        db: PathBuf,
+        #[arg(short = 's', long = "socket")]
+        socket: Option<PathBuf>,
+    },
+}
+
+fn parse_sort(raw: Option<String>) -> Option<SortKey> {
+    match raw.as_deref() {
+        Some("name") => Some(SortKey::Name),
+        Some("path") => Some(SortKey::Path),
+        Some("size") => Some(SortKey::Size),
+        Some("mtime") => Some(SortKey::Mtime),
+        _ => None,
+    }
+}
+
+fn main() {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Index {
+            db,
+            include,
+            exclude_path,
+            exclude_name,
+            exclude_from,
+            exclude_hidden,
+            no_default_excludes,
+        } => {
+            let t0 = Instant::now();
+            let mut excludes = if no_default_excludes {
+                ExcludeRules::default()
+            } else {
+                ExcludeRules::with_defaults()
+            };
+            excludes.exclude_hidden = exclude_hidden;
+            for p in &exclude_path {
+                excludes.add_full_path(p);
+            }
+            for n in &exclude_name {
+                excludes.add_basename(n);
+            }
+            if let Some(ref file) = exclude_from
+                && let Err(e) = excludes.load_exclude_from_file(file)
+            {
+                eprintln!("fastfind index: failed to read --exclude-from: {e}");
+                std::process::exit(1);
+            }
+            let scanned = scan_roots(&include, &excludes);
+            let scan_secs = t0.elapsed().as_secs_f64();
+            let t1 = Instant::now();
+            match write_database(&db, &scanned.roots, &scanned.entries) {
+                Ok(hdr) => {
+                    let save_secs = t1.elapsed().as_secs_f64();
+                    println!(
+                        "indexed {} files, {} folders ({} grams) in {:.2}s (saved in {:.2}s) -> {}",
+                        hdr.file_count,
+                        hdr.folder_count,
+                        hdr.grams_count,
+                        scan_secs,
+                        save_secs,
+                        db.display()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("fastfind index: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::Search {
+            db,
+            socket,
+            no_daemon,
+            limit,
+            sort,
+            desc,
+            regex,
+            match_case,
+            match_path,
+            files_only,
+            folders_only,
+            scope,
+            json,
+            count,
+            query,
+        } => {
+            let req = SearchRequest {
+                query: query.join(" "),
+                regex,
+                match_case,
+                match_path,
+                files_only,
+                folders_only,
+                limit: if count { 0 } else { limit },
+                sort: parse_sort(sort),
+                descending: desc,
+                scope,
+            };
+
+            let responses: Vec<(Vec<SearchHit>, usize)> = db
+                .par_iter()
+                .filter_map(|db_path| {
+                    if !no_daemon && db.len() == 1 {
+                        let sock = socket.clone().unwrap_or_else(|| default_socket_path(db_path));
+                        if sock.exists()
+                            && let Ok(resp) = query_daemon_search(&sock, &req)
+                        {
+                            return Some((resp.hits, resp.total));
+                        }
+                    }
+                    let opened = MmapDatabase::open(db_path).ok()?;
+                    let resp = search_database(&opened, &req);
+                    Some((resp.hits, resp.total))
+                })
+                .collect();
+
+            let mut seen = HashSet::new();
+            let mut merged = Vec::new();
+            let mut total = 0usize;
+            for (hits, t) in responses {
+                total += t;
+                for h in hits {
+                    if seen.insert(h.path.clone()) {
+                        merged.push(h);
+                    }
+                }
+            }
+            if !count && limit > 0 && merged.len() > limit {
+                merged.truncate(limit);
+            }
+
+            if count {
+                println!("{total}");
+            } else if json {
+                for h in &merged {
+                    if let Ok(line) = serde_json::to_string(h) {
+                        println!("{line}");
+                    }
+                }
+                println!("{{\"done\":true,\"total\":{total}}}");
+            } else {
+                for h in &merged {
+                    println!("{}", h.path);
+                }
+            }
+        }
+        Commands::Watch {
+            db,
+            socket,
+            exclude_from,
+            exclude_hidden,
+            quiet,
+        } => {
+            let sock = socket.unwrap_or_else(|| default_socket_path(&db));
+            let mut excludes = ExcludeRules::with_defaults();
+            excludes.exclude_hidden = exclude_hidden;
+            if let Some(ref file) = exclude_from {
+                let _ = excludes.load_exclude_from_file(file);
+            }
+            if let Err(e) = run_watch_daemon(db, sock, excludes, quiet) {
+                eprintln!("fastfind watch: {e}");
+                std::process::exit(1);
+            }
+        }
+        Commands::Stats { db, socket } => {
+            let sock = socket.unwrap_or_else(|| default_socket_path(&db));
+            if sock.exists()
+                && let Ok(stats) = query_daemon_stats(&sock)
+            {
+                println!("{}", serde_json::to_string(&stats).unwrap());
+                return;
+            }
+            match MmapDatabase::open(&db) {
+                Ok(opened) => {
+                    let h = opened.header();
+                    let resp = StatsResponse {
+                        db: db.display().to_string(),
+                        live: false,
+                        files: h.file_count,
+                        folders: h.folder_count,
+                        delta: 0,
+                        includes: opened.roots().to_vec(),
+                    };
+                    println!("{}", serde_json::to_string(&resp).unwrap());
+                }
+                Err(e) => {
+                    eprintln!("fastfind stats: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+}

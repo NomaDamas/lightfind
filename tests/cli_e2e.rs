@@ -1,0 +1,175 @@
+use std::fs;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use tempfile::tempdir;
+use unicode_normalization::UnicodeNormalization;
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_fastfind")
+}
+
+#[test]
+fn cli_indexes_searches_multi_shard_and_handles_hangul_nfd_and_excludes() {
+    let dir = tempdir().unwrap();
+    let vol1 = dir.path().join("vol1");
+    let vol2 = dir.path().join("vol2");
+    fs::create_dir_all(vol1.join("docs")).unwrap();
+    fs::create_dir_all(vol1.join("node_modules")).unwrap();
+    fs::create_dir_all(vol2.join("archive")).unwrap();
+
+    let nfd_file: String = "보안계획서.pdf".nfd().collect();
+    fs::write(vol1.join("docs").join(&nfd_file), "hello").unwrap();
+    fs::write(vol1.join("docs").join("quarterly-report.docx"), "0123456789").unwrap();
+    fs::write(vol1.join("node_modules").join("report-ignored.js"), "x").unwrap();
+    fs::write(vol2.join("archive").join("external-report.pdf"), "external").unwrap();
+
+    let exclude_file = dir.path().join("excludes.txt");
+    fs::write(&exclude_file, "node_modules\n").unwrap();
+
+    let db1 = dir.path().join("vol1.ffdb");
+    let db2 = dir.path().join("vol2.ffdb");
+
+    let out1 = Command::new(bin())
+        .args([
+            "index",
+            "--db",
+            db1.to_str().unwrap(),
+            "--include",
+            vol1.to_str().unwrap(),
+            "--exclude-from",
+            exclude_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
+
+    let out2 = Command::new(bin())
+        .args([
+            "index",
+            "--db",
+            db2.to_str().unwrap(),
+            "--include",
+            vol2.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+
+    let hangul_search = Command::new(bin())
+        .args(["search", "--db", db1.to_str().unwrap(), "--json", "--", "보안"])
+        .output()
+        .unwrap();
+    assert!(hangul_search.status.success());
+    let stdout = String::from_utf8_lossy(&hangul_search.stdout);
+    assert!(stdout.contains(&nfd_file), "stdout={stdout}");
+
+    let multi_search = Command::new(bin())
+        .args([
+            "search",
+            "--db",
+            db1.to_str().unwrap(),
+            "--db",
+            db2.to_str().unwrap(),
+            "--json",
+            "--",
+            "report",
+        ])
+        .output()
+        .unwrap();
+    assert!(multi_search.status.success());
+    let multi_out = String::from_utf8_lossy(&multi_search.stdout);
+    assert!(multi_out.contains("quarterly-report.docx"), "multi={multi_out}");
+    assert!(multi_out.contains("external-report.pdf"), "multi={multi_out}");
+    assert!(!multi_out.contains("report-ignored.js"), "multi={multi_out}");
+}
+
+#[test]
+fn watch_daemon_reflects_live_create_and_delete_via_lsm_delta() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("live");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("initial-alpha.txt"), "init").unwrap();
+
+    let db = dir.path().join("live.ffdb");
+    let sock = dir.path().join("live.sock");
+
+    let idx = Command::new(bin())
+        .args(["index", "--db", db.to_str().unwrap(), "--include", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(idx.status.success());
+
+    let mut child = Command::new(bin())
+        .args([
+            "watch",
+            "--db",
+            db.to_str().unwrap(),
+            "--socket",
+            sock.to_str().unwrap(),
+            "--quiet",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !sock.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(sock.exists(), "daemon socket did not appear");
+
+    let stats = Command::new(bin())
+        .args(["stats", "--db", db.to_str().unwrap(), "--socket", sock.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let stats_str = String::from_utf8_lossy(&stats.stdout);
+    assert!(stats_str.contains("\"live\":true"), "stats={stats_str}");
+
+    let created = root.join("created-bravo.txt");
+    fs::write(&created, "live").unwrap();
+    fs::remove_file(root.join("initial-alpha.txt")).unwrap();
+
+    let mut found_created = false;
+    let mut removed_initial = false;
+    let event_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < event_deadline && !(found_created && removed_initial) {
+        let s1 = Command::new(bin())
+            .args([
+                "search",
+                "--db",
+                db.to_str().unwrap(),
+                "--socket",
+                sock.to_str().unwrap(),
+                "--",
+                "bravo",
+            ])
+            .output()
+            .unwrap();
+        found_created = String::from_utf8_lossy(&s1.stdout).contains("created-bravo.txt");
+
+        let s2 = Command::new(bin())
+            .args([
+                "search",
+                "--db",
+                db.to_str().unwrap(),
+                "--socket",
+                sock.to_str().unwrap(),
+                "--",
+                "alpha",
+            ])
+            .output()
+            .unwrap();
+        removed_initial = !String::from_utf8_lossy(&s2.stdout).contains("initial-alpha.txt");
+
+        if !(found_created && removed_initial) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert!(found_created, "live created file was not observed in watch delta");
+    assert!(removed_initial, "live deleted file was not tombstoned in watch delta");
+}
