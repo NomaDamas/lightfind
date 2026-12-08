@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 description = "Light-speed, lightweight zero-copy mmap trigram and Hangul 2-gram file-name search engine"
+repository = "https://github.com/NomaDamas/lightfind"
+readme = "README.md"
+keywords = ["search", "file-search", "mmap", "trigram", "cli"]
+categories = ["command-line-utilities", "filesystem"]
+exclude = [".github/", "AGENTS.md"]
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
