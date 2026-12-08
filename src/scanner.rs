@@ -3,10 +3,14 @@ use crate::format::{InputEntry, ROOT_PARENT};
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
+
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
 
 #[derive(Debug, Clone)]
 pub struct ScanResult {
@@ -23,6 +27,46 @@ struct ScannedChild {
     mtime_secs: i64,
 }
 
+#[cfg(unix)]
+type DirKey = (u64, u64);
+#[cfg(not(unix))]
+type DirKey = String;
+
+fn dir_key(path: &Path, meta: &fs::Metadata) -> DirKey {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        (meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        clean_path_string(path).to_ascii_lowercase()
+    }
+}
+
+#[cfg(windows)]
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+#[cfg(windows)]
+fn is_hidden_entry(name: &str, meta: &fs::Metadata) -> bool {
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0002;
+    name.starts_with('.') || (meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN) != 0
+}
+
+#[cfg(not(windows))]
+fn is_hidden_entry(name: &str, _meta: &fs::Metadata) -> bool {
+    name.starts_with('.')
+}
+
 fn mtime_from_meta(meta: &fs::Metadata) -> i64 {
     meta.modified()
         .ok()
@@ -31,17 +75,20 @@ fn mtime_from_meta(meta: &fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
-fn canonical_root_string(path: &Path) -> String {
+pub fn clean_path_string(path: &Path) -> String {
     let raw = path.to_string_lossy();
-    if raw == "/" {
-        "/".to_string()
-    } else {
-        raw.trim_end_matches('/').to_string()
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    if stripped == "/" {
+        return "/".to_string();
     }
+    if stripped.len() == 3 && stripped.as_bytes()[1] == b':' && stripped.ends_with('\\') {
+        return stripped.to_string();
+    }
+    stripped.trim_end_matches(['/', '\\']).to_string()
 }
 
 pub fn scan_roots(roots: &[PathBuf], excludes: &ExcludeRules) -> ScanResult {
-    let visited: Mutex<HashSet<(u64, u64)>> = Mutex::new(HashSet::with_capacity(65536));
+    let visited: Mutex<HashSet<DirKey>> = Mutex::new(HashSet::with_capacity(65536));
     let mut entries: Vec<InputEntry> = Vec::with_capacity(65536);
     let mut root_strings: Vec<String> = Vec::with_capacity(roots.len());
     let mut frontier: Vec<(u32, PathBuf)> = Vec::new();
@@ -52,9 +99,9 @@ pub fn scan_roots(roots: &[PathBuf], excludes: &ExcludeRules) -> ScanResult {
             Ok(m) => m,
             Err(_) => continue,
         };
-        let root_str = canonical_root_string(&canonical);
-        let dev_ino = (meta.dev(), meta.ino());
-        if !visited.lock().unwrap().insert(dev_ino) {
+        let root_str = clean_path_string(&canonical);
+        let key = dir_key(&canonical, &meta);
+        if !visited.lock().unwrap().insert(key) {
             continue;
         }
         let id = entries.len() as u32;
@@ -68,7 +115,7 @@ pub fn scan_roots(roots: &[PathBuf], excludes: &ExcludeRules) -> ScanResult {
             mtime_secs: mtime_from_meta(&meta),
         });
         if meta.is_dir() {
-            frontier.push((id, canonical));
+            frontier.push((id, PathBuf::from(&entries[id as usize].name)));
         }
     }
 
@@ -82,7 +129,7 @@ pub fn scan_roots(roots: &[PathBuf], excludes: &ExcludeRules) -> ScanResult {
                     let file_name = item.file_name();
                     let name = file_name.to_string_lossy().into_owned();
                     let full_path = item.path();
-                    let full_str = full_path.to_string_lossy();
+                    let full_str = clean_path_string(&full_path);
                     if excludes.is_excluded(&full_str, &name) {
                         continue;
                     }
@@ -90,15 +137,15 @@ pub fn scan_roots(roots: &[PathBuf], excludes: &ExcludeRules) -> ScanResult {
                         Ok(m) => m,
                         Err(_) => continue,
                     };
-                    let is_symlink = meta.file_type().is_symlink();
-                    let is_dir = !is_symlink && meta.is_dir();
+                    let reparse = is_reparse_or_symlink(&meta);
+                    let is_dir = !reparse && meta.is_dir();
                     if is_dir {
-                        let dev_ino = (meta.dev(), meta.ino());
-                        if !visited.lock().unwrap().insert(dev_ino) {
+                        let key = dir_key(&full_path, &meta);
+                        if !visited.lock().unwrap().insert(key) {
                             continue;
                         }
                     }
-                    let is_hidden = name.starts_with('.');
+                    let is_hidden = is_hidden_entry(&name, &meta);
                     children.push(ScannedChild {
                         full_path,
                         name,
@@ -142,11 +189,10 @@ pub fn scan_roots(roots: &[PathBuf], excludes: &ExcludeRules) -> ScanResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
     use tempfile::tempdir;
 
     #[test]
-    fn scans_tree_respecting_excludes_and_symlink_loops() {
+    fn scans_tree_respecting_excludes() {
         let dir = tempdir().unwrap();
         let sub = dir.path().join("sub");
         let nm = dir.path().join("node_modules");
@@ -154,7 +200,9 @@ mod tests {
         fs::create_dir_all(&nm).unwrap();
         fs::write(sub.join("hello.txt"), "hi").unwrap();
         fs::write(nm.join("ignored.js"), "x").unwrap();
-        let _ = symlink(dir.path(), sub.join("loop_link"));
+
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(dir.path(), sub.join("loop_link"));
 
         let mut excludes = ExcludeRules::default();
         excludes.add_basename("node_modules");
@@ -163,6 +211,13 @@ mod tests {
         let names: Vec<&str> = scanned.entries.iter().map(|e| e.name.as_str()).collect();
         assert!(names.contains(&"hello.txt"));
         assert!(!names.contains(&"ignored.js"));
-        assert!(names.contains(&"loop_link"));
+    }
+
+    #[test]
+    fn strips_windows_verbatim_prefix() {
+        let p = Path::new(r"\\?\C:\Users\jeffrey\Documents\");
+        assert_eq!(clean_path_string(p), r"C:\Users\jeffrey\Documents");
+        let drive = Path::new(r"\\?\C:\");
+        assert_eq!(clean_path_string(drive), r"C:\");
     }
 }

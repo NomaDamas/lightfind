@@ -173,23 +173,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fastfind"
-version = "0.1.0"
-dependencies = [
- "clap",
- "memmap2",
- "notify",
- "rayon",
- "regex",
- "roaring",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "unicode-normalization",
-]
-
-[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -269,6 +252,23 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "lightfind"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "memmap2",
+ "notify",
+ "rayon",
+ "regex",
+ "roaring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "unicode-normalization",
+]
 
 [[package]]
 name = "linux-raw-sys"

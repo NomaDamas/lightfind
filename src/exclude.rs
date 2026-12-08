@@ -11,9 +11,33 @@ pub struct ExcludeRules {
     pub exclude_hidden: bool,
 }
 
+fn normalize_exclude_path(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    #[cfg(windows)]
+    {
+        trimmed.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed.to_string()
+    }
+}
+
+fn normalize_exclude_name(name: &str) -> String {
+    #[cfg(windows)]
+    {
+        name.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        name.to_string()
+    }
+}
+
 impl ExcludeRules {
     pub fn with_defaults() -> Self {
         let mut rules = Self::default();
+        #[cfg(unix)]
         for p in [
             "/dev",
             "/proc",
@@ -22,19 +46,23 @@ impl ExcludeRules {
         ] {
             rules.add_full_path(p);
         }
+        #[cfg(windows)]
+        for name in ["$Recycle.Bin", "System Volume Information"] {
+            rules.add_basename(name);
+        }
         rules
     }
 
     pub fn add_full_path(&mut self, path: &str) {
-        let trimmed = path.trim_end_matches('/');
-        if !trimmed.is_empty() {
-            self.fixed_full_paths.insert(trimmed.to_string());
+        let norm = normalize_exclude_path(path);
+        if !norm.is_empty() {
+            self.fixed_full_paths.insert(norm);
         }
     }
 
     pub fn add_basename(&mut self, name: &str) {
         if !name.is_empty() {
-            self.fixed_basenames.insert(name.to_string());
+            self.fixed_basenames.insert(normalize_exclude_name(name));
         }
     }
 
@@ -56,7 +84,10 @@ impl ExcludeRules {
             }
             if trimmed.contains('*') || trimmed.contains('?') {
                 self.add_wildcard(trimmed);
-            } else if trimmed.starts_with('/') {
+            } else if trimmed.starts_with('/')
+                || trimmed.starts_with('\\')
+                || (trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':')
+            {
                 self.add_full_path(trimmed);
             } else {
                 self.add_basename(trimmed);
@@ -71,11 +102,17 @@ impl ExcludeRules {
         if self.exclude_hidden && basename.starts_with('.') && basename != "." && basename != ".." {
             return true;
         }
-        if !self.fixed_basenames.is_empty() && self.fixed_basenames.contains(basename) {
-            return true;
+        if !self.fixed_basenames.is_empty() {
+            let key = normalize_exclude_name(basename);
+            if self.fixed_basenames.contains(&key) {
+                return true;
+            }
         }
-        if !self.fixed_full_paths.is_empty() && self.fixed_full_paths.contains(full_path) {
-            return true;
+        if !self.fixed_full_paths.is_empty() {
+            let key = normalize_exclude_path(full_path);
+            if self.fixed_full_paths.contains(&key) {
+                return true;
+            }
         }
         for pat in &self.wildcard_patterns {
             if wildcard_match(pat, basename) || wildcard_match(pat, full_path) {
@@ -128,7 +165,10 @@ mod tests {
         rules.add_wildcard("*.tmp");
         rules.exclude_hidden = true;
 
+        #[cfg(unix)]
         assert!(rules.is_excluded("/dev", "dev"));
+        #[cfg(windows)]
+        assert!(rules.is_excluded("C:\\$Recycle.Bin", "$Recycle.Bin"));
         assert!(rules.is_excluded("/a/node_modules", "node_modules"));
         assert!(rules.is_excluded("/a/cache.tmp", "cache.tmp"));
         assert!(rules.is_excluded("/a/.git", ".git"));

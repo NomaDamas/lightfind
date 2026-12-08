@@ -7,7 +7,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub const MAGIC: &[u8; 8] = b"FFDB0001";
+pub const MAGIC: &[u8; 8] = b"LFDB0001";
 pub const ROOT_PARENT: u32 = u32::MAX;
 pub const FLAG_IS_DIR: u16 = 1 << 0;
 pub const FLAG_IS_HIDDEN: u16 = 1 << 1;
@@ -224,7 +224,7 @@ pub fn write_database(
         roots_offset,
     };
 
-    let tmp_path = path.with_extension("ffdb.tmp");
+    let tmp_path = path.with_extension("lfdb.tmp");
     {
         let file = OpenOptions::new()
             .write(true)
@@ -409,13 +409,14 @@ impl MmapDatabase {
         if chain.is_empty() {
             return String::new();
         }
+        let sep = if chain[0].contains('\\') { '\\' } else { '/' };
         let mut out = String::with_capacity(chain.iter().map(|s| s.len() + 1).sum());
         for (i, seg) in chain.iter().enumerate() {
             if i == 0 {
                 out.push_str(seg);
             } else {
-                if !out.ends_with('/') {
-                    out.push('/');
+                if !out.ends_with('/') && !out.ends_with('\\') {
+                    out.push(sep);
                 }
                 out.push_str(seg);
             }
