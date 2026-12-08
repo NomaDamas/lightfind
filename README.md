@@ -11,9 +11,28 @@
 - **Volume sharding**: Search across multiple per-volume `.ffdb` shards in one query (`--db a.ffdb --db b.ffdb`).
 - **Live watch daemon with LSM delta**: Watches folders via FSEvents (macOS) / inotify (Linux), recording live changes in a small in-memory delta + tombstone layer and compacting atomically when the delta reaches threshold.
 
-## Benchmark (`fsearch-cli` vs `fastfind`, 468,691 real entries)
+## Benchmark (`fsearch-cli` vs `fastfind`)
 
-Measured on Apple M4 Max against `/Volumes/SSD1/7` (410,513 files + 58,178 folders):
+### 1. Full 4-Volume Benchmark (`$HOME` + `/Volumes/SSD1` + `/Volumes/SSD2` + `/Volumes/HDD1`, 19,457,393 entries)
+
+Measured on Apple M4 Max (16,985,358 files + 2,472,035 folders, identical hit counts across all queries):
+
+| Metric | `fsearch-cli` (Before) | `fastfind` (After) | Improvement |
+|---|---|---|---|
+| Full indexing time | `417.70 s` | `150.14 s` | **2.8x faster** |
+| DB disk size | `963 MB` | `1.7 GB` | +740 MB (inverted index) |
+| Watch daemon idle RSS | `3,858 MB` | `8 MB` | **482x less RAM** |
+| Watch daemon post-query RSS | `6,973 MB` | `25 MB` | **279x less RAM** |
+| Cold search (`fs-service`, 38 hits) | `2,666.7 ms` / `3,851 MB` RSS | `8.5 ms` / `14.7 MB` RSS | **314x faster / 262x less RAM** |
+| Cold search (`보안`, 29 hits) | `2,850.6 ms` / `4,456 MB` RSS | `6.7 ms` / `9.8 MB` RSS | **425x faster / 455x less RAM** |
+| Cold search (`zzz_nonexistent_xyz`, 0 hits) | `2,509.1 ms` / `3,851 MB` RSS | `6.9 ms` / `8.0 MB` RSS | **364x faster / 481x less RAM** |
+| Warm daemon search (`fs-service`, 38 hits) | `108.0 ms` | `4.8 ms` | **22.5x faster** |
+| Warm daemon search (`보안`, 29 hits) | `441.1 ms` | `4.0 ms` | **110x faster** |
+| Warm daemon search (`zzz_nonexistent_xyz`, 0 hits) | `75.9 ms` | `3.8 ms` | **20x faster** |
+
+### 2. Single-Slot Benchmark (`/Volumes/SSD1/7`, 468,691 entries)
+
+Measured on Apple M4 Max (410,513 files + 58,178 folders):
 
 | Metric | `fsearch-cli` (Before) | `fastfind` (After) | Improvement |
 |---|---|---|---|
