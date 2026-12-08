@@ -1,6 +1,6 @@
 [package]
 name = "lightfind"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "Light-speed, lightweight zero-copy mmap trigram and Hangul 2-gram file-name search engine"
