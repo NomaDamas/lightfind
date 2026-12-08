@@ -46,6 +46,17 @@ Measured on Windows x64 (`DESKTOP-LNC6SH0`, 100,045 files + 501 folders, 100% ex
 | Search (`보안계획서`, 25 hits) | `52.1 ms` | **`12.1 ms`** daemon / **`10.3 ms`** cold | **4.3x–5.1x faster** |
 | Search (`zzz_nonexistent_xyz`, 0 hits) | `50.0 ms` | **`11.3 ms`** daemon / **`9.8 ms`** cold | **4.4x–5.1x faster** |
 
+### 3. Linux — Ubuntu 24.04 x86_64 NVMe (`gpu01`, 338,729 entries)
+
+Measured on Linux 7.0 (`/usr` + `/opt` + `/etc` + `/var/lib` + `/home_local`, 305,387 files + 33,342 folders):
+
+| Metric | `lightfind` (Linux NVMe) |
+|---|---|
+| Full indexing time | `0.72 s` (scan `0.26 s` + save `0.43 s`, `24 MB` `.lfdb`) |
+| Cold search (`--no-daemon`) | `8.2 – 8.9 ms` (peak RSS `6.0 – 20.6 MB`) |
+| Warm daemon search (`inotify` + Unix socket) | `9.2 – 10.6 ms` |
+| `cargo test` (11 unit + 2 live `inotify` E2E) | 13/13 passed (`0.05 s`) |
+
 ## Quickstart
 
 ```sh
