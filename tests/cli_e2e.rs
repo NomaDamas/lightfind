@@ -63,6 +63,14 @@ fn cli_indexes_searches_multi_shard_and_handles_hangul_nfd_and_excludes() {
     let stdout = String::from_utf8_lossy(&hangul_search.stdout);
     assert!(stdout.contains(&nfd_file), "stdout={stdout}");
 
+    let choseong_search = Command::new(bin())
+        .args(["search", "--db", db1.to_str().unwrap(), "--json", "--", "ㅂㅇㄱㅎ"])
+        .output()
+        .unwrap();
+    assert!(choseong_search.status.success());
+    let ch_out = String::from_utf8_lossy(&choseong_search.stdout);
+    assert!(ch_out.contains(&nfd_file), "choseong={ch_out}");
+
     let multi_search = Command::new(bin())
         .args([
             "search",

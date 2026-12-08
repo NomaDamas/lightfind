@@ -2,11 +2,82 @@ use unicode_normalization::UnicodeNormalization;
 
 pub const BIGRAM_TAG: u64 = 1u64 << 63;
 
+const CHOSEONG_TABLE: [char; 19] = [
+    'ㄱ', 'ㄲ', 'ㄴ', 'ㄷ', 'ㄸ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅃ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅉ', 'ㅊ', 'ㅋ',
+    'ㅌ', 'ㅍ', 'ㅎ',
+];
+
 pub fn normalize_key(input: &str) -> String {
     if input.is_ascii() {
         return input.to_ascii_lowercase();
     }
     input.nfc().flat_map(char::to_lowercase).collect()
+}
+
+#[inline]
+pub fn syllable_to_choseong(c: char) -> Option<char> {
+    let cp = c as u32;
+    if (0xAC00..=0xD7A3).contains(&cp) {
+        Some(CHOSEONG_TABLE[((cp - 0xAC00) / 588) as usize])
+    } else if (0x1100..=0x1112).contains(&cp) {
+        Some(CHOSEONG_TABLE[(cp - 0x1100) as usize])
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub fn is_compat_choseong(c: char) -> bool {
+    CHOSEONG_TABLE.contains(&c)
+}
+
+#[inline]
+pub fn contains_choseong_jamo(s: &str) -> bool {
+    s.chars().any(is_compat_choseong)
+}
+
+pub fn choseong_projection(nfc: &str) -> Option<String> {
+    let mut has_syllable = false;
+    for c in nfc.chars() {
+        if syllable_to_choseong(c).is_some() {
+            has_syllable = true;
+            break;
+        }
+    }
+    if !has_syllable {
+        return None;
+    }
+    Some(
+        nfc.chars()
+            .map(|c| syllable_to_choseong(c).unwrap_or(c))
+            .collect(),
+    )
+}
+
+pub fn choseong_contains(pattern_nfc: &str, target_nfc: &str) -> bool {
+    let p: Vec<char> = pattern_nfc.chars().collect();
+    if p.is_empty() {
+        return true;
+    }
+    let t: Vec<char> = target_nfc.chars().collect();
+    if p.len() > t.len() {
+        return false;
+    }
+    for start in 0..=(t.len() - p.len()) {
+        let mut matched = true;
+        for i in 0..p.len() {
+            let pc = p[i];
+            let tc = t[start + i];
+            if pc != tc && !(is_compat_choseong(pc) && syllable_to_choseong(tc) == Some(pc)) {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return true;
+        }
+    }
+    false
 }
 
 #[inline]
@@ -30,9 +101,8 @@ pub fn pack_bigram(a: char, b: char) -> u64 {
     BIGRAM_TAG | ((a as u64) << 21) | (b as u64)
 }
 
-pub fn extract_grams_into(normalized: &str, out: &mut Vec<u64>) {
-    out.clear();
-    let chars: Vec<char> = normalized.chars().collect();
+fn push_grams_for_str(s: &str, out: &mut Vec<u64>) {
+    let chars: Vec<char> = s.chars().collect();
     if chars.len() >= 3 {
         for window in chars.windows(3) {
             out.push(pack_trigram(window[0], window[1], window[2]));
@@ -45,6 +115,14 @@ pub fn extract_grams_into(normalized: &str, out: &mut Vec<u64>) {
             }
         }
     }
+}
+
+pub fn extract_grams_into(normalized: &str, out: &mut Vec<u64>) {
+    out.clear();
+    push_grams_for_str(normalized, out);
+    if let Some(proj) = choseong_projection(normalized) {
+        push_grams_for_str(&proj, out);
+    }
     out.sort_unstable();
     out.dedup();
 }
@@ -52,7 +130,14 @@ pub fn extract_grams_into(normalized: &str, out: &mut Vec<u64>) {
 pub fn extract_query_grams(raw: &str) -> Vec<u64> {
     let norm = normalize_key(raw);
     let mut grams = Vec::new();
-    extract_grams_into(&norm, &mut grams);
+    if contains_choseong_jamo(&norm) {
+        let proj = choseong_projection(&norm).unwrap_or(norm);
+        push_grams_for_str(&proj, &mut grams);
+    } else {
+        push_grams_for_str(&norm, &mut grams);
+    }
+    grams.sort_unstable();
+    grams.dedup();
     grams
 }
 
@@ -74,6 +159,33 @@ mod tests {
         let grams = extract_query_grams("보안");
         assert_eq!(grams.len(), 1);
         assert_eq!(grams[0], pack_bigram('보', '안'));
+    }
+
+    #[test]
+    fn extracts_choseong_bigrams_for_hangul_entries_and_queries() {
+        let mut entry_grams = Vec::new();
+        let nfd_entry: String = "보안계획서.pdf".nfd().collect();
+        extract_grams_into(&normalize_key(&nfd_entry), &mut entry_grams);
+        assert!(entry_grams.contains(&pack_bigram('ㅂ', 'ㅇ')));
+        assert!(entry_grams.contains(&pack_trigram('ㅂ', 'ㅇ', 'ㄱ')));
+
+        let pure_q = extract_query_grams("ㅂㅇㄱㅎ");
+        assert!(pure_q.iter().all(|g| entry_grams.contains(g)));
+
+        let mixed_q = extract_query_grams("보ㅇ");
+        assert_eq!(mixed_q, vec![pack_bigram('ㅂ', 'ㅇ')]);
+        assert!(entry_grams.contains(&mixed_q[0]));
+    }
+
+    #[test]
+    fn choseong_contains_matches_pure_mixed_and_nfd() {
+        let nfd: String = "보안계획서_2026.pdf".nfd().collect();
+        let norm = normalize_key(&nfd);
+        assert!(choseong_contains("ㅂㅇ", &norm));
+        assert!(choseong_contains("ㅂㅇㄱㅎㅅ", &norm));
+        assert!(choseong_contains("보ㅇㄱㅎ", &norm));
+        assert!(choseong_contains("ㄱㅎㅅ_2026", &norm));
+        assert!(!choseong_contains("ㄱㄱ", &norm));
     }
 
     #[test]

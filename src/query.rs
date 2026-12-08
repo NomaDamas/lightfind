@@ -1,6 +1,8 @@
 use crate::exclude::wildcard_match;
 use crate::format::{FLAG_IS_DIR, MmapDatabase};
-use crate::grams::{extract_query_grams, normalize_key};
+use crate::grams::{
+    choseong_contains, contains_choseong_jamo, extract_query_grams, normalize_key,
+};
 use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
 use roaring::RoaringBitmap;
@@ -325,6 +327,8 @@ fn clause_matches(
                     let pn = path_norm_lazy.get_or_insert_with(|| normalize_key(p));
                     if *wildcard {
                         wildcard_match(norm, pn)
+                    } else if contains_choseong_jamo(norm) {
+                        pn.contains(norm.as_str()) || choseong_contains(norm, pn)
                     } else {
                         pn.contains(norm.as_str())
                     }
@@ -337,6 +341,8 @@ fn clause_matches(
                 }
             } else if *wildcard {
                 wildcard_match(norm, name_norm)
+            } else if contains_choseong_jamo(norm) {
+                name_norm.contains(norm.as_str()) || choseong_contains(norm, name_norm)
             } else {
                 name_norm.contains(norm.as_str())
             }
@@ -621,5 +627,35 @@ mod tests {
             },
         );
         assert_eq!(r3.hits.len(), 2);
+
+        let r4 = search_database(
+            &db,
+            &SearchRequest {
+                query: "ㅂㅇㅂㄱ".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r4.hits.len(), 1);
+        assert_eq!(r4.hits[0].name, nfd_name);
+
+        let r5 = search_database(
+            &db,
+            &SearchRequest {
+                query: "보ㅇㅂㄱ ext:pdf".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r5.hits.len(), 1);
+        assert_eq!(r5.hits[0].name, nfd_name);
+
+        let r6 = search_database(
+            &db,
+            &SearchRequest {
+                query: "ㅂ".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r6.hits.len(), 1);
+        assert_eq!(r6.hits[0].name, nfd_name);
     }
 }
