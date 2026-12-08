@@ -5,7 +5,7 @@ use tempfile::tempdir;
 use unicode_normalization::UnicodeNormalization;
 
 fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_fastfind")
+    env!("CARGO_BIN_EXE_lightfind")
 }
 
 #[test]
@@ -26,8 +26,8 @@ fn cli_indexes_searches_multi_shard_and_handles_hangul_nfd_and_excludes() {
     let exclude_file = dir.path().join("excludes.txt");
     fs::write(&exclude_file, "node_modules\n").unwrap();
 
-    let db1 = dir.path().join("vol1.ffdb");
-    let db2 = dir.path().join("vol2.ffdb");
+    let db1 = dir.path().join("vol1.lfdb");
+    let db2 = dir.path().join("vol2.lfdb");
 
     let out1 = Command::new(bin())
         .args([
@@ -90,7 +90,7 @@ fn watch_daemon_reflects_live_create_and_delete_via_lsm_delta() {
     fs::create_dir_all(&root).unwrap();
     fs::write(root.join("initial-alpha.txt"), "init").unwrap();
 
-    let db = dir.path().join("live.ffdb");
+    let db = dir.path().join("live.lfdb");
     let sock = dir.path().join("live.sock");
 
     let idx = Command::new(bin())

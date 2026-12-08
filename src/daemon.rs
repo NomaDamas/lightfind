@@ -2,15 +2,19 @@ use crate::delta::DeltaLayer;
 use crate::exclude::ExcludeRules;
 use crate::format::{write_database, MmapDatabase};
 use crate::query::{SearchHit, SearchRequest, SearchResponse};
-use crate::scanner::scan_roots;
+use crate::scanner::{clean_path_string, scan_roots};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, UNIX_EPOCH};
+
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(windows)]
+use std::net::{TcpListener, TcpStream};
 
 const COMPACT_THRESHOLD: usize = 10_000;
 
@@ -40,9 +44,23 @@ pub fn default_socket_path(db_path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.sock", db_path.display()))
 }
 
+#[cfg(unix)]
+fn connect_daemon(socket_path: &Path, timeout: Duration) -> std::io::Result<UnixStream> {
+    let stream = UnixStream::connect(socket_path)?;
+    stream.set_read_timeout(Some(timeout))?;
+    Ok(stream)
+}
+
+#[cfg(windows)]
+fn connect_daemon(socket_path: &Path, timeout: Duration) -> std::io::Result<TcpStream> {
+    let addr = fs::read_to_string(socket_path)?;
+    let stream = TcpStream::connect(addr.trim())?;
+    stream.set_read_timeout(Some(timeout))?;
+    Ok(stream)
+}
+
 pub fn query_daemon_search(socket_path: &Path, req: &SearchRequest) -> std::io::Result<SearchResponse> {
-    let mut stream = UnixStream::connect(socket_path)?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let mut stream = connect_daemon(socket_path, Duration::from_secs(30))?;
     let payload = serde_json::to_string(&DaemonRequest::Search(req.clone()))?;
     writeln!(stream, "{payload}")?;
     stream.flush()?;
@@ -69,8 +87,7 @@ pub fn query_daemon_search(socket_path: &Path, req: &SearchRequest) -> std::io::
 }
 
 pub fn query_daemon_stats(socket_path: &Path) -> std::io::Result<StatsResponse> {
-    let mut stream = UnixStream::connect(socket_path)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut stream = connect_daemon(socket_path, Duration::from_secs(5))?;
     let payload = serde_json::to_string(&DaemonRequest::Stats)?;
     writeln!(stream, "{payload}")?;
     stream.flush()?;
@@ -85,7 +102,7 @@ fn handle_fs_event(state: &Arc<RwLock<DaemonState>>, event: Event, excludes: &Ex
     {
         let mut guard = state.write().unwrap();
         for path in &event.paths {
-            let full = path.to_string_lossy();
+            let full = clean_path_string(path);
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -103,7 +120,7 @@ fn handle_fs_event(state: &Arc<RwLock<DaemonState>>, event: Event, excludes: &Ex
                         .map(|d| d.as_secs() as i64)
                         .unwrap_or(0);
                     guard.delta.upsert(SearchHit {
-                        path: full.into_owned(),
+                        path: full,
                         name,
                         kind: if is_dir {
                             "folder".to_string()
@@ -140,6 +157,52 @@ fn handle_fs_event(state: &Arc<RwLock<DaemonState>>, event: Event, excludes: &Ex
     }
 }
 
+fn handle_connection<S: Read + Write>(mut stream: S, state: Arc<RwLock<DaemonState>>) {
+    let mut line = String::new();
+    {
+        let mut reader = BufReader::new(&mut stream);
+        if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+            return;
+        }
+    }
+    let Ok(req) = serde_json::from_str::<DaemonRequest>(&line) else {
+        return;
+    };
+    match req {
+        DaemonRequest::Search(search_req) => {
+            let res = {
+                let guard = state.read().unwrap();
+                guard.delta.search_merged(&guard.db, &search_req)
+            };
+            for hit in &res.hits {
+                if let Ok(j) = serde_json::to_string(hit) {
+                    let _ = writeln!(stream, "{j}");
+                }
+            }
+            let _ = writeln!(stream, "{{\"done\":true,\"total\":{}}}", res.total);
+            let _ = stream.flush();
+        }
+        DaemonRequest::Stats => {
+            let resp = {
+                let guard = state.read().unwrap();
+                let h = guard.db.header();
+                StatsResponse {
+                    db: guard.db.path().display().to_string(),
+                    live: true,
+                    files: h.file_count,
+                    folders: h.folder_count,
+                    delta: guard.delta.len(),
+                    includes: guard.db.roots().to_vec(),
+                }
+            };
+            if let Ok(j) = serde_json::to_string(&resp) {
+                let _ = writeln!(stream, "{j}");
+                let _ = stream.flush();
+            }
+        }
+    }
+}
+
 pub fn run_watch_daemon(
     db_path: PathBuf,
     socket_path: PathBuf,
@@ -160,7 +223,6 @@ pub fn run_watch_daemon(
     if let Some(parent) = socket_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let listener = UnixListener::bind(&socket_path)?;
 
     let watch_state = Arc::clone(&state);
     let watch_db_path = db_path.clone();
@@ -176,61 +238,43 @@ pub fn run_watch_daemon(
         let _ = watcher.watch(root, RecursiveMode::Recursive);
     }
 
-    if !quiet {
-        eprintln!(
-            "fastfind watch serving {} on {}",
-            db_path.display(),
-            socket_path.display()
-        );
+    #[cfg(unix)]
+    {
+        let listener = UnixListener::bind(&socket_path)?;
+        if !quiet {
+            eprintln!(
+                "lightfind watch serving {} on {}",
+                db_path.display(),
+                socket_path.display()
+            );
+        }
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let state = Arc::clone(&state);
+            std::thread::spawn(move || handle_connection(stream, state));
+        }
     }
 
-    for stream in listener.incoming() {
-        let Ok(mut stream) = stream else { continue };
-        let state = Arc::clone(&state);
-        std::thread::spawn(move || {
-            let mut line = String::new();
-            let mut reader = BufReader::new(&stream);
-            if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
-                return;
-            }
-            let Ok(req) = serde_json::from_str::<DaemonRequest>(&line) else {
-                return;
-            };
-            match req {
-                DaemonRequest::Search(search_req) => {
-                    let res = {
-                        let guard = state.read().unwrap();
-                        guard.delta.search_merged(&guard.db, &search_req)
-                    };
-                    for hit in &res.hits {
-                        if let Ok(j) = serde_json::to_string(hit) {
-                            let _ = writeln!(stream, "{j}");
-                        }
-                    }
-                    let _ = writeln!(stream, "{{\"done\":true,\"total\":{}}}", res.total);
-                    let _ = stream.flush();
-                }
-                DaemonRequest::Stats => {
-                    let resp = {
-                        let guard = state.read().unwrap();
-                        let h = guard.db.header();
-                        StatsResponse {
-                            db: guard.db.path().display().to_string(),
-                            live: true,
-                            files: h.file_count,
-                            folders: h.folder_count,
-                            delta: guard.delta.len(),
-                            includes: guard.db.roots().to_vec(),
-                        }
-                    };
-                    if let Ok(j) = serde_json::to_string(&resp) {
-                        let _ = writeln!(stream, "{j}");
-                        let _ = stream.flush();
-                    }
-                }
-            }
-        });
+    #[cfg(windows)]
+    {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        fs::write(&socket_path, addr.to_string())?;
+        if !quiet {
+            eprintln!(
+                "lightfind watch serving {} on {} ({})",
+                db_path.display(),
+                socket_path.display(),
+                addr
+            );
+        }
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let state = Arc::clone(&state);
+            std::thread::spawn(move || handle_connection(stream, state));
+        }
     }
+
     drop(watcher);
     Ok(())
 }

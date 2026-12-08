@@ -1,4 +1,6 @@
 /target
+*.lfdb
+*.lfdb.tmp
 *.ffdb
 *.ffdb.tmp
 *.sock

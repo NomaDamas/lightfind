@@ -1,18 +1,18 @@
 use clap::{Parser, Subcommand};
-use fastfind::daemon::{
+use lightfind::daemon::{
     default_socket_path, query_daemon_search, query_daemon_stats, run_watch_daemon, StatsResponse,
 };
-use fastfind::exclude::ExcludeRules;
-use fastfind::format::{write_database, MmapDatabase};
-use fastfind::query::{search_database, SearchHit, SearchRequest, SortKey};
-use fastfind::scanner::scan_roots;
+use lightfind::exclude::ExcludeRules;
+use lightfind::format::{write_database, MmapDatabase};
+use lightfind::query::{search_database, SearchHit, SearchRequest, SortKey};
+use lightfind::scanner::scan_roots;
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
 #[derive(Parser)]
-#[command(name = "fastfind", version, about = "Zero-copy mmap trigram file-name search engine")]
+#[command(name = "lightfind", version, about = "Light-speed, lightweight mmap trigram file-name search engine")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -125,7 +125,7 @@ fn main() {
             if let Some(ref file) = exclude_from
                 && let Err(e) = excludes.load_exclude_from_file(file)
             {
-                eprintln!("fastfind index: failed to read --exclude-from: {e}");
+                eprintln!("lightfind index: failed to read --exclude-from: {e}");
                 std::process::exit(1);
             }
             let scanned = scan_roots(&include, &excludes);
@@ -145,7 +145,7 @@ fn main() {
                     );
                 }
                 Err(e) => {
-                    eprintln!("fastfind index: {e}");
+                    eprintln!("lightfind index: {e}");
                     std::process::exit(1);
                 }
             }
@@ -241,7 +241,7 @@ fn main() {
                 let _ = excludes.load_exclude_from_file(file);
             }
             if let Err(e) = run_watch_daemon(db, sock, excludes, quiet) {
-                eprintln!("fastfind watch: {e}");
+                eprintln!("lightfind watch: {e}");
                 std::process::exit(1);
             }
         }
@@ -267,7 +267,7 @@ fn main() {
                     println!("{}", serde_json::to_string(&resp).unwrap());
                 }
                 Err(e) => {
-                    eprintln!("fastfind stats: {e}");
+                    eprintln!("lightfind stats: {e}");
                     std::process::exit(1);
                 }
             }

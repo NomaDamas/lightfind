@@ -380,8 +380,18 @@ fn matches_entry(
 
     if let Some(scope) = req.scope.as_deref() {
         let p = path_lazy.get_or_insert_with(make_path);
-        let trimmed = scope.trim_end_matches('/');
-        if p != trimmed && !p.starts_with(&format!("{trimmed}/")) {
+        let trimmed = scope.trim_end_matches(['/', '\\']);
+        #[cfg(windows)]
+        let in_scope = {
+            let p_low = p.to_ascii_lowercase();
+            let t_low = trimmed.to_ascii_lowercase();
+            p_low == t_low
+                || p_low.starts_with(&format!("{t_low}\\"))
+                || p_low.starts_with(&format!("{t_low}/"))
+        };
+        #[cfg(not(windows))]
+        let in_scope = p == trimmed || p.starts_with(&format!("{trimmed}/"));
+        if !in_scope {
             return false;
         }
     }
