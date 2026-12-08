@@ -37,6 +37,20 @@ fn normalize_exclude_name(name: &str) -> String {
 impl ExcludeRules {
     pub fn with_defaults() -> Self {
         let mut rules = Self::default();
+        for name in [
+            ".tmp",
+            ".TMP",
+            ".Trash",
+            ".Trashes",
+            ".Spotlight-V100",
+            ".fseventsd",
+            ".DocumentRevisions-V100",
+            ".TemporaryItems",
+            ".shortcut-targets-by-id",
+            ".file-revisions-by-id",
+        ] {
+            rules.add_basename(name);
+        }
         #[cfg(unix)]
         for p in [
             "/dev",

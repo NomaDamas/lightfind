@@ -1,4 +1,4 @@
-use crate::grams::{extract_grams_into, normalize_key};
+use crate::grams::{extract_grams_into, logical_name, normalize_key};
 use memmap2::Mmap;
 use roaring::RoaringBitmap;
 use std::collections::HashMap;
@@ -168,7 +168,7 @@ pub fn write_database(
             mtime_secs: entry.mtime_secs,
         });
 
-        let norm = normalize_key(&entry.name);
+        let norm = normalize_key(logical_name(&entry.name));
         extract_grams_into(&norm, &mut gram_scratch);
         for &g in &gram_scratch {
             gram_map.entry(g).or_default().insert(id);
