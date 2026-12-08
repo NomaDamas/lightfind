@@ -181,3 +181,65 @@ fn watch_daemon_reflects_live_create_and_delete_via_lsm_delta() {
     assert!(found_created, "live created file was not observed in watch delta");
     assert!(removed_initial, "live deleted file was not tombstoned in watch delta");
 }
+
+#[test]
+fn cli_refresh_incrementally_updates_mutated_folders_and_indexes_icloud_stubs() {
+    let dir = tempdir().unwrap();
+    let cloud = dir.path().join("CloudDrive");
+    let stable = cloud.join("Stable");
+    let changing = cloud.join("Changing");
+    fs::create_dir_all(&stable).unwrap();
+    fs::create_dir_all(&changing).unwrap();
+    fs::write(stable.join(".Quarterly Plan.pdf.icloud"), "stub").unwrap();
+    fs::write(changing.join("old-draft.txt"), "old").unwrap();
+
+    let db = dir.path().join("cloud.lfdb");
+    let idx = Command::new(bin())
+        .args([
+            "index",
+            "--db",
+            db.to_str().unwrap(),
+            "--include",
+            cloud.to_str().unwrap(),
+            "--concurrency",
+            "4",
+        ])
+        .output()
+        .unwrap();
+    assert!(idx.status.success());
+
+    let stub_search = Command::new(bin())
+        .args(["search", "--db", db.to_str().unwrap(), "--json", "--", "Quarterly ext:pdf"])
+        .output()
+        .unwrap();
+    assert!(stub_search.status.success());
+    let stub_out = String::from_utf8_lossy(&stub_search.stdout);
+    assert!(stub_out.contains(".Quarterly Plan.pdf.icloud"), "stub={stub_out}");
+
+    let noop = Command::new(bin())
+        .args(["refresh", "--db", db.to_str().unwrap(), "--concurrency", "4", "--json"])
+        .output()
+        .unwrap();
+    assert!(noop.status.success());
+    let noop_out = String::from_utf8_lossy(&noop.stdout);
+    assert!(noop_out.contains("\"rewritten\":false"), "noop={noop_out}");
+
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::write(changing.join("new-cloud-file.docx"), "new").unwrap();
+    fs::remove_file(changing.join("old-draft.txt")).unwrap();
+
+    let inc = Command::new(bin())
+        .args(["refresh", "--db", db.to_str().unwrap(), "--concurrency", "4", "--json"])
+        .output()
+        .unwrap();
+    assert!(inc.status.success());
+    let inc_out = String::from_utf8_lossy(&inc.stdout);
+    assert!(inc_out.contains("\"rewritten\":true"), "inc={inc_out}");
+    assert!(inc_out.contains("\"rescanned_dirs\":1"), "inc={inc_out}");
+
+    let found_new = Command::new(bin())
+        .args(["search", "--db", db.to_str().unwrap(), "--", "new-cloud-file"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&found_new.stdout).contains("new-cloud-file.docx"));
+}

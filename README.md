@@ -57,15 +57,29 @@ Measured on Linux 7.0 (`/usr` + `/opt` + `/etc` + `/var/lib` + `/home_local`, 30
 | Warm daemon search (`inotify` + Unix socket) | `9.2 – 10.6 ms` |
 | `cargo test` (11 unit + 2 live `inotify` E2E) | 13/13 passed (`0.05 s`) |
 
+### 4. Cloud & Network Drives — Cold Index vs Directory-Mtime Incremental Refresh (7 Real Cloud Mounts, 214,355 entries, Zero Hydration)
+
+Measured read-only on macOS across iCloud Drive, 3 Google Drive mounts, 2 OneDrive mounts, and Dropbox (`--concurrency 4`, `readdir` + `symlink_metadata` only — never opens/hydrates evicted cloud files):
+
+| Cloud Mount | Entries (Files / Folders) | Cold Index | Incremental Refresh (`lightfind refresh`) | Speedup | DB Size |
+|---|---|---|---|---|---|
+| `OneDrive-경희대학교` | 211,692 / 1,789 | `3.19 s` | **`52.0 ms`** (`1,789/1,789` dirs reused, `0` file stats) | **61.3x faster** | `14 MB` |
+| `GoogleDrive (gmail)` | 465 / 90 | `0.20 s` | **`0.51 ms`** (`90/90` dirs reused) | **392x faster** | `270 KB` |
+| `GoogleDrive (edai)` | 117 / 98 | `0.13 s` | **`0.37 ms`** (`98/98` dirs reused) | **351x faster** | `49 KB` |
+| `GoogleDrive (markr)` | 66 / 13 | `0.13 s` | **`0.22 ms`** (`13/13` dirs reused) | **591x faster** | `68 KB` |
+| `iCloud Drive` | 18 / 3 | `0.52 s` | **`0.13 ms`** (`3/3` dirs reused) | **4,000x faster** | `18 KB` |
+| **Multi-shard cold search (all 7 `.lfdb`)** | 214,355 total | — | **`7.1 – 11.2 ms`** (`7.6 – 8.1 MB` peak RSS) | — | — |
+
 ## Quickstart
 
 ```sh
 cargo build --release
 
 lightfind index --db home.lfdb --include "$HOME" --exclude-name node_modules --exclude-name .git
+lightfind refresh --db home.lfdb --concurrency 4
 lightfind watch --db home.lfdb --quiet &
 lightfind search --db home.lfdb --json --limit 100 -- "report ext:pdf;docx !draft"
-lightfind search --db home.lfdb --db ssd1.lfdb --json -- "보안"
+lightfind search --db home.lfdb --db ssd1.lfdb --db onedrive.lfdb --json -- "보안"
 lightfind stats --db home.lfdb
 ```
 
