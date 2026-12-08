@@ -2,6 +2,14 @@ use unicode_normalization::UnicodeNormalization;
 
 pub const BIGRAM_TAG: u64 = 1u64 << 63;
 
+pub fn logical_name(raw: &str) -> &str {
+    if raw.len() > 8 && raw.starts_with('.') && raw.ends_with(".icloud") {
+        &raw[1..raw.len() - 7]
+    } else {
+        raw
+    }
+}
+
 pub fn normalize_key(input: &str) -> String {
     if input.is_ascii() {
         return input.to_ascii_lowercase();
@@ -87,5 +95,13 @@ mod tests {
     #[test]
     fn two_char_ascii_returns_no_grams() {
         assert!(extract_query_grams("ab").is_empty());
+    }
+
+    #[test]
+    fn strips_icloud_stub_wrapper_for_logical_name() {
+        assert_eq!(logical_name(".Quarterly Report.pdf.icloud"), "Quarterly Report.pdf");
+        assert_eq!(logical_name(".보안문서.hwp.icloud"), "보안문서.hwp");
+        assert_eq!(logical_name("normal.pdf"), "normal.pdf");
+        assert_eq!(logical_name(".icloud"), ".icloud");
     }
 }

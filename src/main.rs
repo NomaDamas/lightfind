@@ -5,6 +5,7 @@ use lightfind::daemon::{
 use lightfind::exclude::ExcludeRules;
 use lightfind::format::{write_database, MmapDatabase};
 use lightfind::query::{search_database, SearchHit, SearchRequest, SortKey};
+use lightfind::refresh::refresh_database;
 use lightfind::scanner::scan_roots;
 use rayon::prelude::*;
 use std::collections::HashSet;
@@ -35,6 +36,28 @@ enum Commands {
         exclude_hidden: bool,
         #[arg(long = "no-default-excludes")]
         no_default_excludes: bool,
+        #[arg(long = "concurrency", default_value_t = 0)]
+        concurrency: usize,
+    },
+    Refresh {
+        #[arg(short = 'd', long = "db")]
+        db: PathBuf,
+        #[arg(long = "exclude-path")]
+        exclude_path: Vec<String>,
+        #[arg(long = "exclude-name")]
+        exclude_name: Vec<String>,
+        #[arg(long = "exclude-from")]
+        exclude_from: Option<PathBuf>,
+        #[arg(long = "exclude-hidden")]
+        exclude_hidden: bool,
+        #[arg(long = "no-default-excludes")]
+        no_default_excludes: bool,
+        #[arg(long = "concurrency", default_value_t = 0)]
+        concurrency: usize,
+        #[arg(long = "full")]
+        full: bool,
+        #[arg(short = 'j', long = "json")]
+        json: bool,
     },
     Search {
         #[arg(short = 'd', long = "db", required = true)]
@@ -108,6 +131,7 @@ fn main() {
             exclude_from,
             exclude_hidden,
             no_default_excludes,
+            concurrency,
         } => {
             let t0 = Instant::now();
             let mut excludes = if no_default_excludes {
@@ -128,7 +152,14 @@ fn main() {
                 eprintln!("lightfind index: failed to read --exclude-from: {e}");
                 std::process::exit(1);
             }
-            let scanned = scan_roots(&include, &excludes);
+            let scanned = if concurrency > 0 {
+                match rayon::ThreadPoolBuilder::new().num_threads(concurrency).build() {
+                    Ok(pool) => pool.install(|| scan_roots(&include, &excludes)),
+                    Err(_) => scan_roots(&include, &excludes),
+                }
+            } else {
+                scan_roots(&include, &excludes)
+            };
             let scan_secs = t0.elapsed().as_secs_f64();
             let t1 = Instant::now();
             match write_database(&db, &scanned.roots, &scanned.entries) {
@@ -146,6 +177,61 @@ fn main() {
                 }
                 Err(e) => {
                     eprintln!("lightfind index: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::Refresh {
+            db,
+            exclude_path,
+            exclude_name,
+            exclude_from,
+            exclude_hidden,
+            no_default_excludes,
+            concurrency,
+            full,
+            json,
+        } => {
+            let mut excludes = if no_default_excludes {
+                ExcludeRules::default()
+            } else {
+                ExcludeRules::with_defaults()
+            };
+            excludes.exclude_hidden = exclude_hidden;
+            for p in &exclude_path {
+                excludes.add_full_path(p);
+            }
+            for n in &exclude_name {
+                excludes.add_basename(n);
+            }
+            if let Some(ref file) = exclude_from
+                && let Err(e) = excludes.load_exclude_from_file(file)
+            {
+                eprintln!("lightfind refresh: failed to read --exclude-from: {e}");
+                std::process::exit(1);
+            }
+            match refresh_database(&db, &excludes, concurrency, full) {
+                Ok(stats) => {
+                    if json {
+                        println!("{}", serde_json::to_string(&stats).unwrap());
+                    } else {
+                        println!(
+                            "refreshed {} files, {} folders (reused {}/{} dirs, {} files; rescanned {} dirs, {} files; rewritten={}) in {:.2}s -> {}",
+                            stats.files,
+                            stats.folders,
+                            stats.reused_dirs,
+                            stats.reused_dirs + stats.rescanned_dirs,
+                            stats.reused_files,
+                            stats.rescanned_dirs,
+                            stats.scanned_files,
+                            stats.rewritten,
+                            stats.elapsed_secs,
+                            db.display()
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!("lightfind refresh: {e}");
                     std::process::exit(1);
                 }
             }

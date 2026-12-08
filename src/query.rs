@@ -1,6 +1,6 @@
 use crate::exclude::wildcard_match;
 use crate::format::{FLAG_IS_DIR, MmapDatabase};
-use crate::grams::{extract_query_grams, normalize_key};
+use crate::grams::{extract_query_grams, logical_name, normalize_key};
 use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
 use roaring::RoaringBitmap;
@@ -374,7 +374,8 @@ fn matches_entry(
     if req.folders_only && !is_dir {
         return false;
     }
-    let name_norm = normalize_key(name);
+    let display_name = logical_name(name);
+    let name_norm = normalize_key(display_name);
     let mut path_lazy: Option<String> = None;
     let mut path_norm_lazy: Option<String> = None;
 
@@ -405,7 +406,7 @@ fn matches_entry(
         for clause in group {
             if !clause_matches(
                 clause,
-                name,
+                display_name,
                 &name_norm,
                 &mut path_lazy,
                 &mut path_norm_lazy,
