@@ -15,11 +15,66 @@ pub fn logical_name(raw: &str) -> &str {
     }
 }
 
+#[inline]
+fn fold_multilingual_char(c: char) -> char {
+    let cp = c as u32;
+    if cp == 0x3000 {
+        return ' ';
+    }
+    if (0xFF01..=0xFF5E).contains(&cp) {
+        let ascii = ((cp - 0xFEE0) as u8) as char;
+        return ascii.to_ascii_lowercase();
+    }
+    if (0x30A1..=0x30F6).contains(&cp) {
+        return char::from_u32(cp - 0x60).unwrap_or(c);
+    }
+    c
+}
+
+#[inline]
+pub fn hiragana_to_katakana(s: &str) -> Option<String> {
+    let mut changed = false;
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let cp = c as u32;
+        if (0x3041..=0x3096).contains(&cp) {
+            out.push(char::from_u32(cp + 0x60).unwrap_or(c));
+            changed = true;
+        } else {
+            out.push(c);
+        }
+    }
+    if changed {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 pub fn normalize_key(input: &str) -> String {
     if input.is_ascii() {
         return input.to_ascii_lowercase();
     }
-    input.nfc().flat_map(char::to_lowercase).collect()
+    input
+        .nfc()
+        .map(fold_multilingual_char)
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+#[inline]
+pub fn is_compact_separator(c: char) -> bool {
+    matches!(c, ' ' | '-' | '_' | '.' | '\u{3000}')
+}
+
+pub fn compact_key(normalized: &str) -> String {
+    let mut out = String::with_capacity(normalized.len());
+    for c in normalized.chars() {
+        if !is_compact_separator(c) {
+            out.push(c);
+        }
+    }
+    out
 }
 
 #[inline]
@@ -131,6 +186,15 @@ pub fn extract_grams_into(normalized: &str, out: &mut Vec<u64>) {
     if let Some(proj) = choseong_projection(normalized) {
         push_grams_for_str(&proj, out);
     }
+    if normalized.chars().any(is_compact_separator) {
+        let compact = compact_key(normalized);
+        if compact.len() != normalized.len() {
+            push_grams_for_str(&compact, out);
+            if let Some(proj) = choseong_projection(&compact) {
+                push_grams_for_str(&proj, out);
+            }
+        }
+    }
     out.sort_unstable();
     out.dedup();
 }
@@ -149,6 +213,17 @@ pub fn extract_query_grams(raw: &str) -> Vec<u64> {
     grams
 }
 
+pub fn extract_legacy_kana_query_grams(norm: &str) -> Vec<u64> {
+    let Some(kata) = hiragana_to_katakana(norm) else {
+        return Vec::new();
+    };
+    let mut grams = Vec::new();
+    push_grams_for_str(&kata, &mut grams);
+    grams.sort_unstable();
+    grams.dedup();
+    grams
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,6 +235,27 @@ mod tests {
         assert_ne!(nfc, nfd);
         assert_eq!(normalize_key(nfc), normalize_key(&nfd));
         assert_eq!(extract_query_grams(nfc), extract_query_grams(&nfd));
+    }
+
+    #[test]
+    fn normalizes_fullwidth_and_katakana_to_hiragana() {
+        assert_eq!(normalize_key("ＡＰＰ　２０２６"), "app 2026");
+        assert_eq!(normalize_key("ラーメン"), normalize_key("らーめん"));
+        assert_eq!(normalize_key("東京　レポート"), "東京 れぽーと");
+    }
+
+    #[test]
+    fn extracts_compact_grams_across_separators() {
+        let mut entry_grams = Vec::new();
+        extract_grams_into(&normalize_key("탕수육 짜장면.pdf"), &mut entry_grams);
+        let joined_query = extract_query_grams("탕수육짜장면");
+        assert!(!joined_query.is_empty());
+        assert!(joined_query.iter().all(|g| entry_grams.contains(g)));
+
+        let mut en_grams = Vec::new();
+        extract_grams_into(&normalize_key("quarterly-report.docx"), &mut en_grams);
+        let en_query = extract_query_grams("quarterlyreport");
+        assert!(en_query.iter().all(|g| en_grams.contains(g)));
     }
 
     #[test]

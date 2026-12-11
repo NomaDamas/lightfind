@@ -1,7 +1,8 @@
 use crate::exclude::wildcard_match;
 use crate::format::{FLAG_IS_DIR, MmapDatabase};
 use crate::grams::{
-    choseong_contains, contains_choseong_jamo, extract_query_grams, logical_name, normalize_key,
+    choseong_contains, compact_key, contains_choseong_jamo, extract_legacy_kana_query_grams,
+    extract_query_grams, is_cjk_or_hangul, logical_name, normalize_key,
 };
 use crate::rank::{
     is_noise_path_with_roots, node_depth, path_depth, score_hot, upgrade_full_rank, FullRankKey,
@@ -233,13 +234,76 @@ fn parse_groups(req: &SearchRequest) -> Vec<Vec<Clause>> {
     groups
 }
 
-fn candidate_grams_for_group(group: &[Clause]) -> Vec<u64> {
-    let mut grams = Vec::new();
+fn lookup_term_bitmap(db: &MmapDatabase, norm: &str) -> Option<RoaringBitmap> {
+    let grams = extract_query_grams(norm);
+    if grams.is_empty() {
+        return None;
+    }
+    let mut present = Vec::with_capacity(grams.len());
+    for g in &grams {
+        if let Some(entry) = db.lookup_gram(*g) {
+            present.push(entry);
+        }
+    }
+    let primary = if present.is_empty() {
+        None
+    } else {
+        present.sort_unstable_by_key(|e| e.count);
+        let mut map = db.load_posting(present[0]).ok()?;
+        for entry in &present[1..] {
+            if map.is_empty() {
+                break;
+            }
+            let next = db.load_posting(*entry).ok()?;
+            map &= next;
+        }
+        Some(map)
+    };
+
+    let legacy_kana_grams = extract_legacy_kana_query_grams(norm);
+    let legacy_kana = if legacy_kana_grams.is_empty() {
+        None
+    } else {
+        let mut k_present = Vec::with_capacity(legacy_kana_grams.len());
+        for g in &legacy_kana_grams {
+            if let Some(entry) = db.lookup_gram(*g) {
+                k_present.push(entry);
+            }
+        }
+        if k_present.is_empty() {
+            None
+        } else {
+            k_present.sort_unstable_by_key(|e| e.count);
+            let mut kmap = db.load_posting(k_present[0]).ok()?;
+            for entry in &k_present[1..] {
+                if kmap.is_empty() {
+                    break;
+                }
+                let next = db.load_posting(*entry).ok()?;
+                kmap &= next;
+            }
+            Some(kmap)
+        }
+    };
+
+    match (primary, legacy_kana) {
+        (Some(mut a), Some(b)) => {
+            a |= b;
+            Some(a)
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => Some(RoaringBitmap::new()),
+    }
+}
+
+fn narrow_group_bitmap(db: &MmapDatabase, group: &[Clause]) -> Option<RoaringBitmap> {
+    let mut group_map: Option<RoaringBitmap> = None;
     for clause in group {
         if clause.negated {
             continue;
         }
-        match &clause.term {
+        let clause_map = match &clause.term {
             Term::Text {
                 norm,
                 wildcard,
@@ -247,23 +311,43 @@ fn candidate_grams_for_group(group: &[Clause]) -> Vec<u64> {
                 ..
             } if !in_path => {
                 if *wildcard {
+                    let mut wmap: Option<RoaringBitmap> = None;
                     for seg in norm.split(['*', '?']) {
-                        grams.extend(extract_query_grams(seg));
+                        if let Some(bm) = lookup_term_bitmap(db, seg) {
+                            wmap = Some(match wmap {
+                                Some(mut cur) => {
+                                    cur &= bm;
+                                    cur
+                                }
+                                None => bm,
+                            });
+                        }
                     }
+                    wmap
                 } else {
-                    grams.extend(extract_query_grams(norm));
+                    lookup_term_bitmap(db, norm)
                 }
             }
             Term::Ext(exts) if exts.len() == 1 => {
                 let dotted = format!(".{}", exts[0]);
-                grams.extend(extract_query_grams(&dotted));
+                lookup_term_bitmap(db, &dotted)
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(bm) = clause_map {
+            group_map = Some(match group_map {
+                Some(mut cur) => {
+                    cur &= bm;
+                    cur
+                }
+                None => bm,
+            });
+            if group_map.as_ref().is_some_and(RoaringBitmap::is_empty) {
+                return group_map;
+            }
         }
     }
-    grams.sort_unstable();
-    grams.dedup();
-    grams
+    group_map
 }
 
 fn narrow_candidates(db: &MmapDatabase, groups: &[Vec<Clause>]) -> Option<RoaringBitmap> {
@@ -272,32 +356,7 @@ fn narrow_candidates(db: &MmapDatabase, groups: &[Vec<Clause>]) -> Option<Roarin
     }
     let mut union_map = RoaringBitmap::new();
     for group in groups {
-        let grams = candidate_grams_for_group(group);
-        if grams.is_empty() {
-            return None;
-        }
-        let mut dir_entries = Vec::with_capacity(grams.len());
-        for g in grams {
-            match db.lookup_gram(g) {
-                Some(entry) => dir_entries.push(entry),
-                None => {
-                    dir_entries.clear();
-                    break;
-                }
-            }
-        }
-        if dir_entries.is_empty() {
-            continue;
-        }
-        dir_entries.sort_unstable_by_key(|e| e.count);
-        let mut group_map = db.load_posting(dir_entries[0]).ok()?;
-        for entry in &dir_entries[1..] {
-            if group_map.is_empty() {
-                break;
-            }
-            let next = db.load_posting(*entry).ok()?;
-            group_map &= next;
-        }
+        let group_map = narrow_group_bitmap(db, group)?;
         union_map |= group_map;
     }
     Some(union_map)
@@ -347,9 +406,23 @@ fn clause_matches(
             } else if *wildcard {
                 wildcard_match(norm, name_norm)
             } else if contains_choseong_jamo(norm) {
-                name_norm.contains(norm.as_str()) || choseong_contains(norm, name_norm)
-            } else {
                 name_norm.contains(norm.as_str())
+                    || choseong_contains(norm, name_norm)
+                    || {
+                        let cn = compact_key(name_norm);
+                        let ct = compact_key(norm);
+                        cn.contains(ct.as_str()) || choseong_contains(&ct, &cn)
+                    }
+            } else if name_norm.contains(norm.as_str()) {
+                true
+            } else {
+                let ct = compact_key(norm);
+                if ct.chars().count() >= 3 || ct.chars().any(is_cjk_or_hangul) {
+                    let cn = compact_key(name_norm);
+                    cn.contains(ct.as_str())
+                } else {
+                    false
+                }
             }
         }
         Term::Ext(exts) => {
@@ -451,13 +524,12 @@ fn extract_positive_terms_from_groups(groups: &[Vec<Clause>]) -> Vec<String> {
                 && !*in_path
                 && !*wildcard
                 && !norm.is_empty()
+                && !terms.contains(norm)
             {
                 terms.push(norm.clone());
             }
         }
     }
-    terms.sort();
-    terms.dedup();
     terms
 }
 
@@ -1178,5 +1250,100 @@ mod tests {
             },
         );
         assert_eq!(by_size.hits[0].name, "xapp_noise_08999.plist");
+    }
+
+    #[test]
+    fn ranks_multiterm_proximity_order_and_handles_multilingual_space_insensitivity() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("multilingual.lfdb");
+        let entries = vec![
+            InputEntry { parent_id: ROOT_PARENT, name: "/docs".to_string(), is_dir: true, is_hidden: false, size: 0, mtime_secs: 1 },
+            InputEntry { parent_id: 0, name: "짜장면_탕수육.pdf".to_string(), is_dir: false, is_hidden: false, size: 100, mtime_secs: 10 },
+            InputEntry { parent_id: 0, name: "탕수육_2026_메뉴_정리_짜장면.pdf".to_string(), is_dir: false, is_hidden: false, size: 100, mtime_secs: 10 },
+            InputEntry { parent_id: 0, name: "탕수육김치짜장면.pdf".to_string(), is_dir: false, is_hidden: false, size: 100, mtime_secs: 10 },
+            InputEntry { parent_id: 0, name: "탕수육 짜장면.pdf".to_string(), is_dir: false, is_hidden: false, size: 100, mtime_secs: 10 },
+            InputEntry { parent_id: 0, name: "탕자라나미수지리지미육 짜짜쨔짜자조조조장기기기기면.pdf".to_string(), is_dir: false, is_hidden: false, size: 100, mtime_secs: 10 },
+            InputEntry { parent_id: 0, name: "ラーメン_メニュー.pdf".to_string(), is_dir: false, is_hidden: false, size: 100, mtime_secs: 10 },
+            InputEntry { parent_id: 0, name: "北京年度报告.pdf".to_string(), is_dir: false, is_hidden: false, size: 100, mtime_secs: 10 },
+            InputEntry { parent_id: 0, name: "Quarterly-Report-2026.docx".to_string(), is_dir: false, is_hidden: false, size: 100, mtime_secs: 10 },
+            InputEntry { parent_id: 0, name: "2026보고서.pdf".to_string(), is_dir: false, is_hidden: false, size: 100, mtime_secs: 10 },
+            InputEntry { parent_id: 0, name: "어쩌구보고서.pdf".to_string(), is_dir: false, is_hidden: false, size: 100, mtime_secs: 10 },
+        ];
+        write_database(&db_path, &["/docs".to_string()], &entries).unwrap();
+        let db = MmapDatabase::open(&db_path).unwrap();
+
+        let multi = search_database(
+            &db,
+            &SearchRequest {
+                query: "탕수육 짜장면".to_string(),
+                limit: 10,
+                ..Default::default()
+            },
+        );
+        let names: Vec<&str> = multi.hits.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "탕수육 짜장면.pdf",
+                "탕수육김치짜장면.pdf",
+                "탕수육_2026_메뉴_정리_짜장면.pdf",
+                "짜장면_탕수육.pdf",
+            ]
+        );
+
+        let joined = search_database(
+            &db,
+            &SearchRequest {
+                query: "탕수육짜장면".to_string(),
+                limit: 10,
+                ..Default::default()
+            },
+        );
+        assert_eq!(joined.hits.len(), 1);
+        assert_eq!(joined.hits[0].name, "탕수육 짜장면.pdf");
+
+        let jp = search_database(
+            &db,
+            &SearchRequest {
+                query: "らーめん　めにゅー".to_string(),
+                limit: 10,
+                ..Default::default()
+            },
+        );
+        assert_eq!(jp.hits.len(), 1);
+        assert_eq!(jp.hits[0].name, "ラーメン_メニュー.pdf");
+
+        let zh = search_database(
+            &db,
+            &SearchRequest {
+                query: "北京 报告".to_string(),
+                limit: 10,
+                ..Default::default()
+            },
+        );
+        assert_eq!(zh.hits.len(), 1);
+        assert_eq!(zh.hits[0].name, "北京年度报告.pdf");
+
+        let en = search_database(
+            &db,
+            &SearchRequest {
+                query: "ＱＵＡＲＴＥＲＬＹＲＥＰＯＲＴ".to_string(),
+                limit: 10,
+                ..Default::default()
+            },
+        );
+        assert_eq!(en.hits.len(), 1);
+        assert_eq!(en.hits[0].name, "Quarterly-Report-2026.docx");
+
+        let boundary = search_database(
+            &db,
+            &SearchRequest {
+                query: "보고서".to_string(),
+                limit: 10,
+                ..Default::default()
+            },
+        );
+        assert_eq!(boundary.hits[0].name, "2026보고서.pdf");
+        assert_eq!(boundary.hits[1].name, "어쩌구보고서.pdf");
     }
 }

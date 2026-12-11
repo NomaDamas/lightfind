@@ -1,5 +1,5 @@
 use crate::format::{HotNode, MmapDatabase, FLAG_IS_DIR, FLAG_IS_HIDDEN, ROOT_PARENT};
-use crate::grams::{logical_name, normalize_key};
+use crate::grams::{compact_key, logical_name, normalize_key};
 use std::collections::HashMap;
 
 pub const CLASS_UNKNOWN: u8 = 0;
@@ -17,6 +17,8 @@ pub struct HotRankKey {
     pub normal_zone: bool,
     pub not_noise_ext: bool,
     pub match_tier: u8,
+    pub multi_term_order: u8,
+    pub proximity_bps: u16,
     pub coverage_bps: u16,
     pub content_kind: u8,
 }
@@ -674,8 +676,51 @@ pub fn is_random_or_hash_stem(stem: &str) -> bool {
 fn is_separator_char(ch: char) -> bool {
     matches!(
         ch,
-        ' ' | '-' | '_' | '.' | '/' | '\\' | '(' | ')' | '[' | ']' | '{' | '}' | ':' | '@'
+        ' ' | '-'
+            | '_'
+            | '.'
+            | '/'
+            | '\\'
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | ':'
+            | '@'
+            | '\u{3000}'
     )
+}
+
+#[inline]
+fn char_script(c: char) -> u8 {
+    if c.is_ascii_digit() {
+        return 2;
+    }
+    if c.is_ascii_alphabetic() {
+        return 1;
+    }
+    let cp = c as u32;
+    if (0xAC00..=0xD7A3).contains(&cp)
+        || (0x1100..=0x11FF).contains(&cp)
+        || (0x3130..=0x318F).contains(&cp)
+    {
+        return 3;
+    }
+    if (0x4E00..=0x9FFF).contains(&cp) || (0x3400..=0x4DBF).contains(&cp) {
+        return 4;
+    }
+    if (0x3040..=0x309F).contains(&cp) {
+        return 5;
+    }
+    if (0x30A0..=0x30FF).contains(&cp) {
+        return 6;
+    }
+    if c.is_alphabetic() {
+        return 1;
+    }
+    0
 }
 
 fn has_word_boundary_match(stem_raw: &str, stem_norm: &str, term_norm: &str) -> bool {
@@ -688,10 +733,18 @@ fn has_word_boundary_match(stem_raw: &str, stem_norm: &str, term_norm: &str) -> 
         if pos == 0 {
             return true;
         }
-        if let Some(prev) = stem_norm[..pos].chars().next_back()
-            && is_separator_char(prev)
-        {
-            return true;
+        if let (Some(prev), Some(cur)) = (
+            stem_norm[..pos].chars().next_back(),
+            stem_norm[pos..].chars().next(),
+        ) {
+            if is_separator_char(prev) {
+                return true;
+            }
+            let ps = char_script(prev);
+            let cs = char_script(cur);
+            if ps != 0 && cs != 0 && ps != cs {
+                return true;
+            }
         }
         if stem_raw.len() == stem_norm.len() && stem_raw.is_char_boundary(pos) {
             let prev_raw = stem_raw[..pos].chars().next_back();
@@ -707,6 +760,64 @@ fn has_word_boundary_match(stem_raw: &str, stem_norm: &str, term_norm: &str) -> 
         offset = pos + step;
     }
     false
+}
+
+fn find_ordered_term_span(stem_norm: &str, terms: &[String]) -> Option<(bool, usize, usize)> {
+    let mut cursor_byte = 0usize;
+    let mut first_char: Option<usize> = None;
+    let mut last_end_char = 0usize;
+    let mut prev_end_char: Option<usize> = None;
+    let mut adjacent = true;
+
+    for term in terms {
+        let rel = stem_norm[cursor_byte..].find(term.as_str())?;
+        let start_byte = cursor_byte + rel;
+        let end_byte = start_byte + term.len();
+        let start_char = stem_norm[..start_byte].chars().count();
+        let term_chars = term.chars().count();
+        let end_char = start_char + term_chars;
+        if first_char.is_none() {
+            first_char = Some(start_char);
+        }
+        if let Some(prev_end) = prev_end_char {
+            let gap = start_char.saturating_sub(prev_end);
+            if gap > 1 {
+                adjacent = false;
+            } else if gap == 1 {
+                let between = stem_norm[..start_byte].chars().next_back();
+                if !between.is_some_and(is_separator_char) {
+                    adjacent = false;
+                }
+            }
+        }
+        prev_end_char = Some(end_char);
+        last_end_char = end_char;
+        cursor_byte = end_byte;
+    }
+
+    let min_c = first_char?;
+    Some((adjacent, min_c, last_end_char.saturating_sub(min_c).max(1)))
+}
+
+fn find_unordered_term_span(stem_norm: &str, terms: &[String]) -> Option<usize> {
+    let mut min_char = usize::MAX;
+    let mut max_end_char = 0usize;
+    for term in terms {
+        let pos = stem_norm.find(term.as_str())?;
+        let start_char = stem_norm[..pos].chars().count();
+        let end_char = start_char + term.chars().count();
+        if start_char < min_char {
+            min_char = start_char;
+        }
+        if end_char > max_end_char {
+            max_end_char = end_char;
+        }
+    }
+    if min_char == usize::MAX {
+        None
+    } else {
+        Some(max_end_char.saturating_sub(min_char).max(1))
+    }
 }
 
 pub fn score_hot(
@@ -745,6 +856,8 @@ pub fn score_hot(
             normal_zone,
             not_noise_ext,
             match_tier: tier,
+            multi_term_order: 0,
+            proximity_bps: 0,
             coverage_bps: 0,
             content_kind,
         };
@@ -755,15 +868,10 @@ pub fn score_hot(
     let random_stem = is_random_or_hash_stem(stem_raw);
     let hashed_chunk = !random_stem && has_hashed_chunk_suffix(stem_raw);
 
-    let mut best_tier = TIER_SUBSTRING;
-    let mut matched_chars = 0usize;
-
-    for term in positive_terms {
-        if term.is_empty() {
-            continue;
-        }
+    if positive_terms.len() == 1 {
+        let term = &positive_terms[0];
         let term_chars = term.chars().count();
-        let tier = if stem_norm == *term {
+        let mut best_tier = if stem_norm == *term {
             TIER_EXACT
         } else if stem_norm.starts_with(term.as_str()) {
             TIER_PREFIX
@@ -772,26 +880,91 @@ pub fn score_hot(
         } else if stem_norm.contains(term.as_str()) {
             TIER_SUBSTRING
         } else {
-            continue;
+            let compact_stem = compact_key(&stem_norm);
+            let compact_term = compact_key(term);
+            if compact_stem == compact_term {
+                TIER_EXACT
+            } else if compact_stem.starts_with(compact_term.as_str()) {
+                TIER_PREFIX
+            } else {
+                TIER_SUBSTRING
+            }
         };
-        if tier > best_tier {
-            best_tier = tier;
+
+        if (random_stem || hashed_chunk) && best_tier < TIER_EXACT {
+            best_tier = TIER_RANDOM_HASH;
         }
-        matched_chars = matched_chars.saturating_add(term_chars);
+        let coverage_bps = ((term_chars.saturating_mul(1000)) / stem_chars).min(1000) as u16;
+        return HotRankKey {
+            normal_zone,
+            not_noise_ext,
+            match_tier: best_tier,
+            multi_term_order: 0,
+            proximity_bps: 0,
+            coverage_bps,
+            content_kind,
+        };
     }
 
-    let match_tier = if (random_stem || hashed_chunk) && best_tier < TIER_EXACT {
-        TIER_RANDOM_HASH
+    let stem_compact = compact_key(&stem_norm);
+    let mut joined_compact = String::new();
+    let mut sum_term_chars = 0usize;
+    for term in positive_terms {
+        let ct = compact_key(term);
+        sum_term_chars = sum_term_chars.saturating_add(ct.chars().count());
+        joined_compact.push_str(&ct);
+    }
+
+    let (mut match_tier, multi_term_order, proximity_bps) = if !joined_compact.is_empty() && stem_compact == joined_compact {
+        (TIER_EXACT, 3, 1000)
+    } else if !joined_compact.is_empty() && stem_compact.starts_with(joined_compact.as_str()) {
+        (TIER_PREFIX, 3, 1000)
+    } else if let Some((adjacent, first_pos, span)) = find_ordered_term_span(&stem_norm, positive_terms) {
+        let order = if adjacent { 3 } else { 2 };
+        let prox = ((sum_term_chars.saturating_mul(1000)) / span.max(1)).min(1000) as u16;
+        let tier = if first_pos == 0 {
+            TIER_PREFIX
+        } else if positive_terms
+            .iter()
+            .all(|t| has_word_boundary_match(stem_raw, &stem_norm, t))
+        {
+            TIER_BOUNDARY
+        } else {
+            TIER_SUBSTRING
+        };
+        (tier, order, prox)
+    } else if let Some(span) = find_unordered_term_span(&stem_norm, positive_terms) {
+        let prox = ((sum_term_chars.saturating_mul(1000)) / span.max(1)).min(1000) as u16;
+        let tier = if positive_terms
+            .iter()
+            .any(|t| stem_norm.starts_with(t.as_str()))
+        {
+            TIER_PREFIX
+        } else if positive_terms
+            .iter()
+            .all(|t| has_word_boundary_match(stem_raw, &stem_norm, t))
+        {
+            TIER_BOUNDARY
+        } else {
+            TIER_SUBSTRING
+        };
+        (tier, 1, prox)
     } else {
-        best_tier
+        (TIER_SUBSTRING, 1, 0)
     };
 
-    let coverage_bps = ((matched_chars.saturating_mul(1000)) / stem_chars).min(1000) as u16;
+    if (random_stem || hashed_chunk) && match_tier < TIER_EXACT {
+        match_tier = TIER_RANDOM_HASH;
+    }
+
+    let coverage_bps = ((sum_term_chars.saturating_mul(1000)) / stem_chars).min(1000) as u16;
 
     HotRankKey {
         normal_zone,
         not_noise_ext,
         match_tier,
+        multi_term_order,
+        proximity_bps,
         coverage_bps,
         content_kind,
     }
