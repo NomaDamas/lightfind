@@ -3,11 +3,16 @@ use crate::format::{FLAG_IS_DIR, MmapDatabase};
 use crate::grams::{
     choseong_contains, contains_choseong_jamo, extract_query_grams, logical_name, normalize_key,
 };
+use crate::rank::{
+    is_noise_path_with_roots, node_depth, path_depth, score_hot, upgrade_full_rank, FullRankKey,
+    HotRankKey, LazyNoiseCache, NodeClassTable,
+};
 use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -430,9 +435,312 @@ fn matches_entry(
     false
 }
 
-pub fn search_database(db: &MmapDatabase, req: &SearchRequest) -> SearchResponse {
+fn extract_positive_terms_from_groups(groups: &[Vec<Clause>]) -> Vec<String> {
+    let mut terms = Vec::new();
+    for group in groups {
+        for clause in group {
+            if clause.negated {
+                continue;
+            }
+            if let Term::Text {
+                norm,
+                wildcard,
+                in_path,
+                ..
+            } = &clause.term
+                && !*in_path
+                && !*wildcard
+                && !norm.is_empty()
+            {
+                terms.push(norm.clone());
+            }
+        }
+    }
+    terms.sort();
+    terms.dedup();
+    terms
+}
+
+pub fn extract_positive_name_terms(req: &SearchRequest) -> Vec<String> {
     let groups = parse_groups(req);
-    let need_all = req.sort.is_some() || req.limit == 0;
+    extract_positive_terms_from_groups(&groups)
+}
+
+pub fn sort_hits_by_key(hits: &mut [SearchHit], sort_key: SortKey, descending: bool) {
+    hits.sort_by(|a, b| {
+        let ord = match sort_key {
+            SortKey::Name => a.name.cmp(&b.name),
+            SortKey::Path => a.path.cmp(&b.path),
+            SortKey::Size => a.size.cmp(&b.size),
+            SortKey::Mtime => a.mtime.cmp(&b.mtime),
+        };
+        if descending {
+            ord.reverse()
+        } else {
+            ord
+        }
+    });
+}
+
+pub fn rank_search_hits(hits: &mut [SearchHit], req: &SearchRequest) {
+    rank_search_hits_with_roots(hits, req, &[]);
+}
+
+pub fn rank_search_hits_with_roots(hits: &mut [SearchHit], req: &SearchRequest, roots: &[String]) {
+    if let Some(sort_key) = req.sort {
+        sort_hits_by_key(hits, sort_key, req.descending);
+        return;
+    }
+    let positive_terms = extract_positive_name_terms(req);
+    hits.sort_by(|a, b| {
+        let ka = hit_full_rank(a, &positive_terms, roots);
+        let kb = hit_full_rank(b, &positive_terms, roots);
+        kb.cmp(&ka).then_with(|| a.path.cmp(&b.path))
+    });
+}
+
+fn hit_full_rank(hit: &SearchHit, positive_terms: &[String], roots: &[String]) -> FullRankKey {
+    let is_dir = hit.kind == "folder";
+    let normal_zone = !is_noise_path_with_roots(&hit.path, is_dir, roots);
+    let hot = score_hot(&hit.name, is_dir, normal_zone, positive_terms);
+    let depth = path_depth(&hit.path);
+    upgrade_full_rank(hot, is_dir, hit.size, depth, hit.mtime)
+}
+
+#[inline]
+fn push_top_k(heap: &mut BinaryHeap<Reverse<(HotRankKey, Reverse<u32>)>>, key: HotRankKey, id: u32, cap: usize) {
+    let item = Reverse((key, Reverse(id)));
+    if heap.len() < cap {
+        heap.push(item);
+    } else if let Some(min_item) = heap.peek()
+        && item.0 > min_item.0
+    {
+        heap.pop();
+        heap.push(item);
+    }
+}
+
+fn eval_ranked_slice(
+    db: &MmapDatabase,
+    groups: &[Vec<Clause>],
+    req: &SearchRequest,
+    positive_terms: &[String],
+    ids: &[u32],
+    classes: Option<&NodeClassTable>,
+    pool_limit: usize,
+) -> (Vec<(HotRankKey, u32)>, usize) {
+    let mut heap: BinaryHeap<Reverse<(HotRankKey, Reverse<u32>)>> =
+        BinaryHeap::with_capacity(pool_limit.min(ids.len()) + 1);
+    let mut local_cache = if classes.is_none() {
+        Some(LazyNoiseCache::with_capacity(256))
+    } else {
+        None
+    };
+    let mut matched = 0usize;
+
+    for &id in ids {
+        let node = db.hot_node(id);
+        let is_dir = (node.flags & FLAG_IS_DIR) != 0;
+        let name = db.name_str(node);
+        if matches_entry(
+            groups,
+            req,
+            name,
+            is_dir,
+            &|| db.full_path(id),
+            &|| db.cold_meta(id).size,
+        ) {
+            matched += 1;
+            let normal_zone = match classes {
+                Some(table) => table.is_normal(id),
+                None => local_cache.as_mut().unwrap().is_normal(db, id),
+            };
+            let key = score_hot(name, is_dir, normal_zone, positive_terms);
+            push_top_k(&mut heap, key, id, pool_limit);
+        }
+    }
+
+    let items = heap.into_iter().map(|Reverse((k, Reverse(id)))| (k, id)).collect();
+    (items, matched)
+}
+
+fn search_database_ranked(
+    db: &MmapDatabase,
+    groups: &[Vec<Clause>],
+    req: &SearchRequest,
+    classes: Option<&NodeClassTable>,
+) -> SearchResponse {
+    let limit = req.limit;
+    let pool_limit = limit.saturating_mul(4).clamp(64, 512).max(limit);
+    let positive_terms = extract_positive_terms_from_groups(groups);
+
+    let (pool, total): (Vec<(HotRankKey, u32)>, usize) = if let Some(bitmap) = narrow_candidates(db, groups) {
+        if bitmap.len() <= 8_192 {
+            let mut heap: BinaryHeap<Reverse<(HotRankKey, Reverse<u32>)>> =
+                BinaryHeap::with_capacity(pool_limit.min(bitmap.len() as usize) + 1);
+            let mut local_cache = if classes.is_none() {
+                Some(LazyNoiseCache::with_capacity(256))
+            } else {
+                None
+            };
+            let mut matched = 0usize;
+            for id in bitmap.iter() {
+                let node = db.hot_node(id);
+                let is_dir = (node.flags & FLAG_IS_DIR) != 0;
+                let name = db.name_str(node);
+                if matches_entry(
+                    groups,
+                    req,
+                    name,
+                    is_dir,
+                    &|| db.full_path(id),
+                    &|| db.cold_meta(id).size,
+                ) {
+                    matched += 1;
+                    let normal_zone = match classes {
+                        Some(table) => table.is_normal(id),
+                        None => local_cache.as_mut().unwrap().is_normal(db, id),
+                    };
+                    let key = score_hot(name, is_dir, normal_zone, &positive_terms);
+                    push_top_k(&mut heap, key, id, pool_limit);
+                }
+            }
+            let items = heap.into_iter().map(|Reverse((k, Reverse(id)))| (k, id)).collect();
+            (items, matched)
+        } else {
+            let all_ids: Vec<u32> = bitmap.iter().collect();
+            let parts: Vec<(Vec<(HotRankKey, u32)>, usize)> = all_ids
+                .par_chunks(4096)
+                .map(|chunk| {
+                    eval_ranked_slice(db, groups, req, &positive_terms, chunk, classes, pool_limit)
+                })
+                .collect();
+            let mut merged_heap: BinaryHeap<Reverse<(HotRankKey, Reverse<u32>)>> =
+                BinaryHeap::with_capacity(pool_limit + 1);
+            let mut total = 0usize;
+            for (items, count) in parts {
+                total += count;
+                for (key, id) in items {
+                    push_top_k(&mut merged_heap, key, id, pool_limit);
+                }
+            }
+            let items = merged_heap
+                .into_iter()
+                .map(|Reverse((k, Reverse(id)))| (k, id))
+                .collect();
+            (items, total)
+        }
+    } else {
+        let total_nodes = db.node_count();
+        let chunk_size = 8192u32;
+        let num_chunks = total_nodes.div_ceil(chunk_size);
+        let parts: Vec<(Vec<(HotRankKey, u32)>, usize)> = (0..num_chunks)
+            .into_par_iter()
+            .map(|chunk_idx| {
+                let start = chunk_idx * chunk_size;
+                let end = (start + chunk_size).min(total_nodes);
+                let mut heap: BinaryHeap<Reverse<(HotRankKey, Reverse<u32>)>> =
+                    BinaryHeap::with_capacity(pool_limit.min((end - start) as usize) + 1);
+                let mut local_cache = if classes.is_none() {
+                    Some(LazyNoiseCache::with_capacity(256))
+                } else {
+                    None
+                };
+                let mut matched = 0usize;
+                for id in start..end {
+                    let node = db.hot_node(id);
+                    let is_dir = (node.flags & FLAG_IS_DIR) != 0;
+                    let name = db.name_str(node);
+                    if matches_entry(
+                        groups,
+                        req,
+                        name,
+                        is_dir,
+                        &|| db.full_path(id),
+                        &|| db.cold_meta(id).size,
+                    ) {
+                        matched += 1;
+                        let normal_zone = match classes {
+                            Some(table) => table.is_normal(id),
+                            None => local_cache.as_mut().unwrap().is_normal(db, id),
+                        };
+                        let key = score_hot(name, is_dir, normal_zone, &positive_terms);
+                        push_top_k(&mut heap, key, id, pool_limit);
+                    }
+                }
+                let items = heap.into_iter().map(|Reverse((k, Reverse(id)))| (k, id)).collect();
+                (items, matched)
+            })
+            .collect();
+        let mut merged_heap: BinaryHeap<Reverse<(HotRankKey, Reverse<u32>)>> =
+            BinaryHeap::with_capacity(pool_limit + 1);
+        let mut total = 0usize;
+        for (items, count) in parts {
+            total += count;
+            for (key, id) in items {
+                push_top_k(&mut merged_heap, key, id, pool_limit);
+            }
+        }
+        let items = merged_heap
+            .into_iter()
+            .map(|Reverse((k, Reverse(id)))| (k, id))
+            .collect();
+        (items, total)
+    };
+
+    let mut ranked: Vec<(FullRankKey, u32)> = pool
+        .into_iter()
+        .map(|(hot, id)| {
+            let node = db.hot_node(id);
+            let meta = db.cold_meta(id);
+            let is_dir = (node.flags & FLAG_IS_DIR) != 0;
+            let depth = node_depth(db, id);
+            (upgrade_full_rank(hot, is_dir, meta.size, depth, meta.mtime_secs), id)
+        })
+        .collect();
+
+    ranked.sort_by(|(ka, ida), (kb, idb)| kb.cmp(ka).then_with(|| ida.cmp(idb)));
+    if ranked.len() > limit {
+        ranked.truncate(limit);
+    }
+
+    let hits: Vec<SearchHit> = ranked
+        .into_iter()
+        .map(|(_, id)| {
+            let node = db.hot_node(id);
+            let meta = db.cold_meta(id);
+            let is_dir = (node.flags & FLAG_IS_DIR) != 0;
+            SearchHit {
+                path: db.full_path(id),
+                name: db.name_str(node).to_string(),
+                kind: if is_dir {
+                    "folder".to_string()
+                } else {
+                    "file".to_string()
+                },
+                size: meta.size,
+                mtime: meta.mtime_secs,
+            }
+        })
+        .collect();
+
+    SearchResponse { hits, total }
+}
+
+pub fn search_database(db: &MmapDatabase, req: &SearchRequest) -> SearchResponse {
+    search_database_with_classes(db, req, None)
+}
+
+pub fn search_database_with_classes(
+    db: &MmapDatabase,
+    req: &SearchRequest,
+    classes: Option<&NodeClassTable>,
+) -> SearchResponse {
+    let groups = parse_groups(req);
+    if req.sort.is_none() && req.limit > 0 {
+        return search_database_ranked(db, &groups, req, classes);
+    }
+
     let limit = if req.limit == 0 { usize::MAX } else { req.limit };
 
     let matched_ids: Vec<u32> = if let Some(bitmap) = narrow_candidates(db, &groups) {
@@ -450,30 +758,20 @@ pub fn search_database(db: &MmapDatabase, req: &SearchRequest) -> SearchResponse
                 &|| db.cold_meta(id).size,
             ) {
                 ids.push(id);
-                if !need_all && ids.len() >= limit {
-                    break;
-                }
             }
         }
         ids
     } else {
         let total_nodes = db.node_count();
-        let found = AtomicUsize::new(0);
         let chunk_size = 8192u32;
         let num_chunks = total_nodes.div_ceil(chunk_size);
         let per_chunk: Vec<Vec<u32>> = (0..num_chunks)
             .into_par_iter()
             .map(|chunk_idx| {
                 let mut local = Vec::new();
-                if !need_all && found.load(Ordering::Relaxed) >= limit {
-                    return local;
-                }
                 let start = chunk_idx * chunk_size;
                 let end = (start + chunk_size).min(total_nodes);
                 for id in start..end {
-                    if !need_all && found.load(Ordering::Relaxed) >= limit {
-                        break;
-                    }
                     let node = db.hot_node(id);
                     let is_dir = (node.flags & FLAG_IS_DIR) != 0;
                     let name = db.name_str(node);
@@ -486,7 +784,6 @@ pub fn search_database(db: &MmapDatabase, req: &SearchRequest) -> SearchResponse
                         &|| db.cold_meta(id).size,
                     ) {
                         local.push(id);
-                        found.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 local
@@ -517,19 +814,7 @@ pub fn search_database(db: &MmapDatabase, req: &SearchRequest) -> SearchResponse
         .collect();
 
     if let Some(sort_key) = req.sort {
-        hits.sort_by(|a, b| {
-            let ord = match sort_key {
-                SortKey::Name => a.name.cmp(&b.name),
-                SortKey::Path => a.path.cmp(&b.path),
-                SortKey::Size => a.size.cmp(&b.size),
-                SortKey::Mtime => a.mtime.cmp(&b.mtime),
-            };
-            if req.descending {
-                ord.reverse()
-            } else {
-                ord
-            }
-        });
+        sort_hits_by_key(&mut hits, sort_key, req.descending);
     }
 
     if hits.len() > limit {
@@ -658,5 +943,240 @@ mod tests {
         );
         assert_eq!(r6.hits.len(), 1);
         assert_eq!(r6.hits[0].name, nfd_name);
+    }
+
+    #[test]
+    fn ranks_meaningful_prefix_and_external_ssd_above_noise_and_random_names() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("rank.lfdb");
+        let mut entries = vec![
+            InputEntry {
+                parent_id: ROOT_PARENT,
+                name: "/".to_string(),
+                is_dir: true,
+                is_hidden: false,
+                size: 0,
+                mtime_secs: 1,
+            },
+            InputEntry {
+                parent_id: 0,
+                name: "System".to_string(),
+                is_dir: true,
+                is_hidden: false,
+                size: 0,
+                mtime_secs: 1,
+            },
+            InputEntry {
+                parent_id: 0,
+                name: "Users".to_string(),
+                is_dir: true,
+                is_hidden: false,
+                size: 0,
+                mtime_secs: 1,
+            },
+            InputEntry {
+                parent_id: 2,
+                name: "alice".to_string(),
+                is_dir: true,
+                is_hidden: false,
+                size: 0,
+                mtime_secs: 1,
+            },
+            InputEntry {
+                parent_id: 3,
+                name: "Desktop".to_string(),
+                is_dir: true,
+                is_hidden: false,
+                size: 0,
+                mtime_secs: 1,
+            },
+            InputEntry {
+                parent_id: 0,
+                name: "Volumes".to_string(),
+                is_dir: true,
+                is_hidden: false,
+                size: 0,
+                mtime_secs: 1,
+            },
+            InputEntry {
+                parent_id: 5,
+                name: "SSD2".to_string(),
+                is_dir: true,
+                is_hidden: false,
+                size: 0,
+                mtime_secs: 1,
+            },
+            InputEntry {
+                parent_id: 6,
+                name: "archive".to_string(),
+                is_dir: true,
+                is_hidden: false,
+                size: 0,
+                mtime_secs: 1,
+            },
+        ];
+
+        for i in 0..150 {
+            entries.push(InputEntry {
+                parent_id: 1,
+                name: format!("sys_apple_{i}.plist"),
+                is_dir: false,
+                is_hidden: false,
+                size: 512,
+                mtime_secs: 1000 + i,
+            });
+        }
+        entries.push(InputEntry {
+            parent_id: 4,
+            name: "sdfegdsappefasdx.json".to_string(),
+            is_dir: false,
+            is_hidden: false,
+            size: 1024,
+            mtime_secs: 2000,
+        });
+        entries.push(InputEntry {
+            parent_id: 7,
+            name: "apple.pdf".to_string(),
+            is_dir: false,
+            is_hidden: false,
+            size: 4096,
+            mtime_secs: 500,
+        });
+        entries.push(InputEntry {
+            parent_id: 4,
+            name: "my_app_notes.md".to_string(),
+            is_dir: false,
+            is_hidden: false,
+            size: 2048,
+            mtime_secs: 500,
+        });
+
+        write_database(&db_path, &["/".to_string()], &entries).unwrap();
+        let db = MmapDatabase::open(&db_path).unwrap();
+
+        let res = search_database(
+            &db,
+            &SearchRequest {
+                query: "app".to_string(),
+                limit: 5,
+                ..Default::default()
+            },
+        );
+        assert_eq!(res.hits.len(), 5);
+        assert_eq!(res.hits[0].path, "/Volumes/SSD2/archive/apple.pdf");
+        assert_eq!(res.hits[1].path, "/Users/alice/Desktop/my_app_notes.md");
+        assert_eq!(res.hits[2].path, "/Users/alice/Desktop/sdfegdsappefasdx.json");
+        assert!(res.total >= 153);
+    }
+
+    #[test]
+    fn still_finds_system_files_when_no_user_matches_exist() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("sys.lfdb");
+        let entries = vec![
+            InputEntry {
+                parent_id: ROOT_PARENT,
+                name: "/".to_string(),
+                is_dir: true,
+                is_hidden: false,
+                size: 0,
+                mtime_secs: 1,
+            },
+            InputEntry {
+                parent_id: 0,
+                name: "System".to_string(),
+                is_dir: true,
+                is_hidden: false,
+                size: 0,
+                mtime_secs: 1,
+            },
+            InputEntry {
+                parent_id: 1,
+                name: "launchd_daemon.plist".to_string(),
+                is_dir: false,
+                is_hidden: false,
+                size: 100,
+                mtime_secs: 10,
+            },
+        ];
+        write_database(&db_path, &["/".to_string()], &entries).unwrap();
+        let db = MmapDatabase::open(&db_path).unwrap();
+
+        let res = search_database(
+            &db,
+            &SearchRequest {
+                query: "launchd_daemon".to_string(),
+                limit: 10,
+                ..Default::default()
+            },
+        );
+        assert_eq!(res.hits.len(), 1);
+        assert_eq!(res.hits[0].name, "launchd_daemon.plist");
+    }
+
+    #[test]
+    fn parallel_large_candidate_pool_and_explicit_sort_work_correctly() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("large.lfdb");
+        let mut entries = vec![
+            InputEntry { parent_id: ROOT_PARENT, name: "/".to_string(), is_dir: true, is_hidden: false, size: 0, mtime_secs: 1 },
+            InputEntry { parent_id: 0, name: "System".to_string(), is_dir: true, is_hidden: false, size: 0, mtime_secs: 1 },
+            InputEntry { parent_id: 0, name: "Volumes".to_string(), is_dir: true, is_hidden: false, size: 0, mtime_secs: 1 },
+            InputEntry { parent_id: 2, name: "SSD1".to_string(), is_dir: true, is_hidden: false, size: 0, mtime_secs: 1 },
+        ];
+        for i in 0..9_000 {
+            entries.push(InputEntry {
+                parent_id: 1,
+                name: format!("xapp_noise_{i:05}.plist"),
+                is_dir: false,
+                is_hidden: false,
+                size: 100 + i as u64,
+                mtime_secs: 100 + i as i64,
+            });
+        }
+        entries.push(InputEntry {
+            parent_id: 3,
+            name: "apple.docx".to_string(),
+            is_dir: false,
+            is_hidden: false,
+            size: 50,
+            mtime_secs: 10,
+        });
+
+        write_database(&db_path, &["/".to_string()], &entries).unwrap();
+        let db = MmapDatabase::open(&db_path).unwrap();
+
+        let ranked = search_database(
+            &db,
+            &SearchRequest {
+                query: "app".to_string(),
+                limit: 3,
+                ..Default::default()
+            },
+        );
+        assert_eq!(ranked.total, 9_001);
+        assert_eq!(ranked.hits[0].path, "/Volumes/SSD1/apple.docx");
+
+        let two_char = search_database(
+            &db,
+            &SearchRequest {
+                query: "ap".to_string(),
+                limit: 3,
+                ..Default::default()
+            },
+        );
+        assert_eq!(two_char.hits[0].path, "/Volumes/SSD1/apple.docx");
+
+        let by_size = search_database(
+            &db,
+            &SearchRequest {
+                query: "app".to_string(),
+                limit: 3,
+                sort: Some(SortKey::Size),
+                descending: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(by_size.hits[0].name, "xapp_noise_08999.plist");
     }
 }
