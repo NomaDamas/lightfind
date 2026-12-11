@@ -356,3 +356,55 @@ fn live_watch_and_cli_rank_meaningful_files_above_random_and_cache_noise() {
 
     assert!(exact_promoted, "live exact match app.md was not promoted above apple.pdf");
 }
+
+#[test]
+fn cli_supports_multilingual_space_insensitive_and_multiterm_proximity_ranking() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("multi");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("짜장면_탕수육.pdf"), "1").unwrap();
+    fs::write(root.join("탕수육_2026_메뉴_정리_짜장면.pdf"), "2").unwrap();
+    fs::write(root.join("탕수육김치짜장면.pdf"), "3").unwrap();
+    fs::write(root.join("탕수육 짜장면.pdf"), "4").unwrap();
+    fs::write(root.join("ラーメン_メニュー.pdf"), "5").unwrap();
+    fs::write(root.join("北京年度报告.pdf"), "6").unwrap();
+
+    let db = dir.path().join("multi.lfdb");
+    let idx = Command::new(bin())
+        .args(["index", "--db", db.to_str().unwrap(), "--include", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(idx.status.success(), "{}", String::from_utf8_lossy(&idx.stderr));
+
+    let q1 = Command::new(bin())
+        .args(["search", "--db", db.to_str().unwrap(), "--", "탕수육", "짜장면"])
+        .output()
+        .unwrap();
+    let lines1: Vec<String> = String::from_utf8_lossy(&q1.stdout).lines().map(String::from).collect();
+    assert_eq!(lines1.len(), 4, "lines1={lines1:?}");
+    assert!(lines1[0].ends_with("탕수육 짜장면.pdf"));
+    assert!(lines1[1].ends_with("탕수육김치짜장면.pdf"));
+    assert!(lines1[2].ends_with("탕수육_2026_메뉴_정리_짜장면.pdf"));
+    assert!(lines1[3].ends_with("짜장면_탕수육.pdf"));
+
+    let q2 = Command::new(bin())
+        .args(["search", "--db", db.to_str().unwrap(), "--", "탕수육짜장면"])
+        .output()
+        .unwrap();
+    let out2 = String::from_utf8_lossy(&q2.stdout);
+    assert!(out2.contains("탕수육 짜장면.pdf"), "out2={out2}");
+
+    let q3 = Command::new(bin())
+        .args(["search", "--db", db.to_str().unwrap(), "--", "らーめん"])
+        .output()
+        .unwrap();
+    let out3 = String::from_utf8_lossy(&q3.stdout);
+    assert!(out3.contains("ラーメン_メニュー.pdf"), "out3={out3}");
+
+    let q4 = Command::new(bin())
+        .args(["search", "--db", db.to_str().unwrap(), "--", "北京", "报告"])
+        .output()
+        .unwrap();
+    let out4 = String::from_utf8_lossy(&q4.stdout);
+    assert!(out4.contains("北京年度报告.pdf"), "out4={out4}");
+}
