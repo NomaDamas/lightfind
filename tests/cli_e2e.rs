@@ -243,3 +243,105 @@ fn cli_refresh_incrementally_updates_mutated_folders_and_indexes_icloud_stubs() 
         .unwrap();
     assert!(String::from_utf8_lossy(&found_new.stdout).contains("new-cloud-file.docx"));
 }
+
+#[test]
+fn live_watch_and_cli_rank_meaningful_files_above_random_and_cache_noise() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("workspace");
+    let caches = root.join("Caches");
+    let docs = root.join("docs");
+    let external = root.join("external_archive");
+    fs::create_dir_all(&caches).unwrap();
+    fs::create_dir_all(&docs).unwrap();
+    fs::create_dir_all(&external).unwrap();
+
+    for i in 0..30 {
+        fs::write(caches.join(format!("app_cache_{i}.json")), "{}").unwrap();
+    }
+    fs::write(docs.join("sdfegdsappefasdx.json"), "{}").unwrap();
+    fs::write(external.join("apple.pdf"), "content").unwrap();
+
+    let db = dir.path().join("rank-live.lfdb");
+    let sock = dir.path().join("rank-live.sock");
+
+    let idx = Command::new(bin())
+        .args([
+            "index",
+            "--db",
+            db.to_str().unwrap(),
+            "--include",
+            root.to_str().unwrap(),
+            "--no-default-excludes",
+        ])
+        .output()
+        .unwrap();
+    assert!(idx.status.success(), "{}", String::from_utf8_lossy(&idx.stderr));
+
+    let cold = Command::new(bin())
+        .args(["search", "--db", db.to_str().unwrap(), "--limit", "5", "--", "app"])
+        .output()
+        .unwrap();
+    assert!(cold.status.success());
+    let cold_lines: Vec<String> = String::from_utf8_lossy(&cold.stdout)
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(cold_lines.len(), 5);
+    assert!(cold_lines[0].ends_with("apple.pdf"), "cold={cold_lines:?}");
+    assert!(cold_lines[1].ends_with("sdfegdsappefasdx.json"), "cold={cold_lines:?}");
+
+    let mut child = Command::new(bin())
+        .args([
+            "watch",
+            "--db",
+            db.to_str().unwrap(),
+            "--socket",
+            sock.to_str().unwrap(),
+            "--quiet",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !sock.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(sock.exists(), "daemon socket did not appear");
+
+    fs::write(docs.join("app.md"), "exact match").unwrap();
+
+    let mut exact_promoted = false;
+    let event_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < event_deadline && !exact_promoted {
+        let live = Command::new(bin())
+            .args([
+                "search",
+                "--db",
+                db.to_str().unwrap(),
+                "--socket",
+                sock.to_str().unwrap(),
+                "--limit",
+                "5",
+                "--",
+                "app",
+            ])
+            .output()
+            .unwrap();
+        let lines: Vec<String> = String::from_utf8_lossy(&live.stdout)
+            .lines()
+            .map(String::from)
+            .collect();
+        if lines.len() >= 2 && lines[0].ends_with("app.md") && lines[1].ends_with("apple.pdf") {
+            exact_promoted = true;
+        } else {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert!(exact_promoted, "live exact match app.md was not promoted above apple.pdf");
+}

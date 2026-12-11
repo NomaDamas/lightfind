@@ -4,7 +4,7 @@ use lightfind::daemon::{
 };
 use lightfind::exclude::ExcludeRules;
 use lightfind::format::{write_database, MmapDatabase};
-use lightfind::query::{search_database, SearchHit, SearchRequest, SortKey};
+use lightfind::query::{rank_search_hits, search_database, SearchHit, SearchRequest, SortKey};
 use lightfind::refresh::refresh_database;
 use lightfind::scanner::scan_roots;
 use rayon::prelude::*;
@@ -283,6 +283,7 @@ fn main() {
                 })
                 .collect();
 
+            let multi_shard = responses.len() > 1;
             let mut seen = HashSet::new();
             let mut merged = Vec::new();
             let mut total = 0usize;
@@ -293,6 +294,9 @@ fn main() {
                         merged.push(h);
                     }
                 }
+            }
+            if multi_shard {
+                rank_search_hits(&mut merged, &req);
             }
             if !count && limit > 0 && merged.len() > limit {
                 merged.truncate(limit);

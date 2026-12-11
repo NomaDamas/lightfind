@@ -2,6 +2,7 @@ use crate::delta::DeltaLayer;
 use crate::exclude::ExcludeRules;
 use crate::format::{write_database, MmapDatabase};
 use crate::query::{SearchHit, SearchRequest, SearchResponse};
+use crate::rank::NodeClassTable;
 use crate::scanner::{clean_path_string, scan_roots};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,7 @@ pub struct StatsResponse {
 
 struct DaemonState {
     db: MmapDatabase,
+    classes: NodeClassTable,
     delta: DeltaLayer,
 }
 
@@ -150,8 +152,10 @@ fn handle_fs_event(state: &Arc<RwLock<DaemonState>>, event: Event, excludes: &Ex
         if write_database(db_path, &scanned.roots, &scanned.entries).is_ok()
             && let Ok(new_db) = MmapDatabase::open(db_path)
         {
+            let new_classes = NodeClassTable::build(&new_db);
             let mut guard = state.write().unwrap();
             guard.db = new_db;
+            guard.classes = new_classes;
             guard.delta.clear();
         }
     }
@@ -172,7 +176,9 @@ fn handle_connection<S: Read + Write>(mut stream: S, state: Arc<RwLock<DaemonSta
         DaemonRequest::Search(search_req) => {
             let res = {
                 let guard = state.read().unwrap();
-                guard.delta.search_merged(&guard.db, &search_req)
+                guard
+                    .delta
+                    .search_merged_with_classes(&guard.db, &search_req, Some(&guard.classes))
             };
             for hit in &res.hits {
                 if let Ok(j) = serde_json::to_string(hit) {
@@ -211,9 +217,11 @@ pub fn run_watch_daemon(
 ) -> std::io::Result<()> {
     let db = MmapDatabase::open(&db_path)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let classes = NodeClassTable::build(&db);
     let roots: Vec<PathBuf> = db.roots().iter().map(PathBuf::from).collect();
     let state = Arc::new(RwLock::new(DaemonState {
         db,
+        classes,
         delta: DeltaLayer::default(),
     }));
 
