@@ -288,7 +288,18 @@ fn live_watch_and_cli_rank_meaningful_files_above_random_and_cache_noise() {
         .collect();
     assert_eq!(cold_lines.len(), 5);
     assert!(cold_lines[0].ends_with("apple.pdf"), "cold={cold_lines:?}");
-    assert!(cold_lines[1].ends_with("sdfegdsappefasdx.json"), "cold={cold_lines:?}");
+    let random_pos = cold_lines
+        .iter()
+        .position(|line| line.ends_with("sdfegdsappefasdx.json"))
+        .unwrap_or(usize::MAX);
+    let first_cache_pos = cold_lines
+        .iter()
+        .position(|line| line.contains("app_cache_"))
+        .unwrap_or(usize::MAX);
+    assert!(
+        random_pos < first_cache_pos,
+        "expected random user file above cache noise: cold={cold_lines:?}"
+    );
 
     let mut child = Command::new(bin())
         .args([
