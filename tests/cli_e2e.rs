@@ -408,3 +408,286 @@ fn cli_supports_multilingual_space_insensitive_and_multiterm_proximity_ranking()
     let out4 = String::from_utf8_lossy(&q4.stdout);
     assert!(out4.contains("北京年度报告.pdf"), "out4={out4}");
 }
+
+#[test]
+fn watch_compacts_out_of_process_clears_delta_and_enforces_cooldown() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("watched");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("seed.txt"), "seed").unwrap();
+
+    let db = dir.path().join("compact.lfdb");
+    let sock = dir.path().join("compact.sock");
+    let excludes = dir.path().join("excludes.txt");
+    fs::write(&excludes, "ignored_dir\n").unwrap();
+
+    let idx = Command::new(bin())
+        .args([
+            "index",
+            "--db",
+            db.to_str().unwrap(),
+            "--include",
+            root.to_str().unwrap(),
+            "--exclude-from",
+            excludes.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(idx.status.success(), "{}", String::from_utf8_lossy(&idx.stderr));
+
+    let mut child = Command::new(bin())
+        .args([
+            "watch",
+            "--db",
+            db.to_str().unwrap(),
+            "--socket",
+            sock.to_str().unwrap(),
+            "--exclude-from",
+            excludes.to_str().unwrap(),
+            "--compact-threshold",
+            "4",
+            "--compact-cooldown-secs",
+            "60",
+            "--quiet",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !sock.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(sock.exists(), "daemon socket did not appear");
+
+    fs::create_dir_all(root.join("ignored_dir")).unwrap();
+    for i in 0..6 {
+        fs::write(root.join("ignored_dir").join(format!("skip-{i}.txt")), "x").unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    let stats_ignored = Command::new(bin())
+        .args(["stats", "--db", db.to_str().unwrap(), "--socket", sock.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let stats_ignored_json: serde_json::Value = serde_json::from_slice(&stats_ignored.stdout).unwrap();
+    assert_eq!(stats_ignored_json["delta"].as_u64(), Some(0), "stats={stats_ignored_json}");
+
+    std::thread::sleep(Duration::from_millis(1100));
+    for i in 0..6 {
+        fs::write(root.join(format!("wave1-{i}.txt")), "w1").unwrap();
+    }
+
+    let mut compacted = false;
+    let mut files_after_wave1 = 0u64;
+    let compact_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < compact_deadline {
+        let st = Command::new(bin())
+            .args(["stats", "--db", db.to_str().unwrap(), "--socket", sock.to_str().unwrap()])
+            .output()
+            .unwrap();
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&st.stdout)
+            && v["files"].as_u64().unwrap_or(0) >= 7
+            && v["delta"].as_u64().unwrap_or(99) < 4
+        {
+            files_after_wave1 = v["files"].as_u64().unwrap_or(0);
+            compacted = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(compacted, "out-of-process compaction did not update db and drain delta");
+
+    std::thread::sleep(Duration::from_millis(1100));
+    for i in 0..6 {
+        fs::write(root.join(format!("wave2-{i}.txt")), "w2").unwrap();
+    }
+    let mut wave2_in_delta = false;
+    let wave2_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < wave2_deadline {
+        let st = Command::new(bin())
+            .args(["stats", "--db", db.to_str().unwrap(), "--socket", sock.to_str().unwrap()])
+            .output()
+            .unwrap();
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&st.stdout)
+            && v["delta"].as_u64().unwrap_or(0) >= 6
+        {
+            wave2_in_delta = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(wave2_in_delta, "wave2 should stay in delta during cooldown");
+    std::thread::sleep(Duration::from_millis(600));
+    let st_after = Command::new(bin())
+        .args(["stats", "--db", db.to_str().unwrap(), "--socket", sock.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let v_after: serde_json::Value = serde_json::from_slice(&st_after.stdout).unwrap();
+    assert_eq!(
+        v_after["files"].as_u64(),
+        Some(files_after_wave1),
+        "cooldown should prevent immediate second compaction: {v_after}"
+    );
+    assert!(
+        v_after["delta"].as_u64().unwrap_or(0) >= 6,
+        "cooldown should keep wave2 in delta: {v_after}"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn watch_self_exits_when_db_is_removed() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("orphan-check");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("a.txt"), "a").unwrap();
+
+    let db = dir.path().join("orphan.lfdb");
+    let sock = dir.path().join("orphan.sock");
+
+    let idx = Command::new(bin())
+        .args(["index", "--db", db.to_str().unwrap(), "--include", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(idx.status.success());
+
+    let mut child = Command::new(bin())
+        .args([
+            "watch",
+            "--db",
+            db.to_str().unwrap(),
+            "--socket",
+            sock.to_str().unwrap(),
+            "--liveness-poll-ms",
+            "100",
+            "--quiet",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !sock.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(sock.exists(), "daemon socket did not appear");
+
+    fs::remove_file(&db).unwrap();
+
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    let mut exited = false;
+    while Instant::now() < exit_deadline {
+        if child.try_wait().unwrap().is_some() {
+            exited = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if !exited {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    assert!(exited, "watch daemon did not self-exit after db removal");
+}
+
+#[test]
+fn watch_self_exits_when_socket_is_removed_or_parent_dies() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("sock-parent");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("a.txt"), "a").unwrap();
+
+    let db = dir.path().join("sp.lfdb");
+    let sock1 = dir.path().join("sp1.sock");
+
+    let idx = Command::new(bin())
+        .args(["index", "--db", db.to_str().unwrap(), "--include", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(idx.status.success());
+
+    let mut child1 = Command::new(bin())
+        .args([
+            "watch",
+            "--db",
+            db.to_str().unwrap(),
+            "--socket",
+            sock1.to_str().unwrap(),
+            "--liveness-poll-ms",
+            "100",
+            "--quiet",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !sock1.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(sock1.exists(), "daemon socket did not appear");
+    fs::remove_file(&sock1).unwrap();
+
+    let mut exited1 = false;
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < exit_deadline {
+        if child1.try_wait().unwrap().is_some() {
+            exited1 = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if !exited1 {
+        let _ = child1.kill();
+    }
+    let _ = child1.wait();
+    assert!(exited1, "watch daemon did not self-exit after socket removal");
+
+    let mut short_parent = Command::new(bin())
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let dead_pid = short_parent.id();
+    let _ = short_parent.wait();
+
+    let sock2 = dir.path().join("sp2.sock");
+    let mut child2 = Command::new(bin())
+        .args([
+            "watch",
+            "--db",
+            db.to_str().unwrap(),
+            "--socket",
+            sock2.to_str().unwrap(),
+            "--liveness-poll-ms",
+            "100",
+            "--parent-pid",
+            &dead_pid.to_string(),
+            "--quiet",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut exited2 = false;
+    let exit_deadline2 = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < exit_deadline2 {
+        if child2.try_wait().unwrap().is_some() {
+            exited2 = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if !exited2 {
+        let _ = child2.kill();
+    }
+    let _ = child2.wait();
+    assert!(exited2, "watch daemon did not self-exit when parent pid was gone");
+}

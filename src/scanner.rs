@@ -130,7 +130,7 @@ pub fn scan_roots(roots: &[PathBuf], excludes: &ExcludeRules) -> ScanResult {
                     let name = file_name.to_string_lossy().into_owned();
                     let full_path = item.path();
                     let full_str = clean_path_string(&full_path);
-                    if excludes.is_excluded(&full_str, &name) {
+                    if excludes.is_excluded_with_roots(&full_str, &name, &root_strings) {
                         continue;
                     }
                     let meta = match fs::symlink_metadata(&full_path) {

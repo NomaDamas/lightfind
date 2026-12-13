@@ -6,21 +6,56 @@ use crate::query::{
 use crate::rank::NodeClassTable;
 use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Default)]
+pub const DEFAULT_MAX_DELTA_ENTRIES: usize = 50_000;
+
+#[derive(Debug, Clone)]
+struct SeqHit {
+    seq: u64,
+    hit: SearchHit,
+}
+
+#[derive(Debug)]
 pub struct DeltaLayer {
-    upserts: HashMap<String, SearchHit>,
-    tombstones: HashSet<String>,
+    upserts: HashMap<String, SeqHit>,
+    tombstones: HashMap<String, u64>,
+    next_seq: u64,
+    max_entries: usize,
+}
+
+impl Default for DeltaLayer {
+    fn default() -> Self {
+        Self::with_max_entries(DEFAULT_MAX_DELTA_ENTRIES)
+    }
 }
 
 impl DeltaLayer {
+    pub fn with_max_entries(max_entries: usize) -> Self {
+        Self {
+            upserts: HashMap::new(),
+            tombstones: HashMap::new(),
+            next_seq: 0,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    pub fn current_seq(&self) -> u64 {
+        self.next_seq
+    }
+
     pub fn upsert(&mut self, hit: SearchHit) {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
         self.tombstones.remove(&hit.path);
-        self.upserts.insert(hit.path.clone(), hit);
+        self.upserts.insert(hit.path.clone(), SeqHit { seq, hit });
+        self.enforce_cap();
     }
 
     pub fn remove(&mut self, path: &str) {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
         self.upserts.remove(path);
-        self.tombstones.insert(path.to_string());
+        self.tombstones.insert(path.to_string(), seq);
+        self.enforce_cap();
     }
 
     pub fn len(&self) -> usize {
@@ -31,9 +66,41 @@ impl DeltaLayer {
         self.upserts.is_empty() && self.tombstones.is_empty()
     }
 
+    pub fn prune_up_to(&mut self, seq: u64) {
+        self.upserts.retain(|_, entry| entry.seq > seq);
+        self.tombstones.retain(|_, &mut s| s > seq);
+        self.upserts.shrink_to_fit();
+        self.tombstones.shrink_to_fit();
+    }
+
     pub fn clear(&mut self) {
         self.upserts.clear();
         self.tombstones.clear();
+        self.upserts.shrink_to_fit();
+        self.tombstones.shrink_to_fit();
+    }
+
+    fn enforce_cap(&mut self) {
+        let total = self.len();
+        if total <= self.max_entries {
+            return;
+        }
+        let target = if self.max_entries >= 64 {
+            self.max_entries - (self.max_entries / 8)
+        } else {
+            self.max_entries
+        };
+        let to_remove = total.saturating_sub(target);
+        if to_remove == 0 {
+            return;
+        }
+        let mut seqs: Vec<u64> = Vec::with_capacity(total);
+        seqs.extend(self.upserts.values().map(|e| e.seq));
+        seqs.extend(self.tombstones.values().copied());
+        let nth = (to_remove - 1).min(seqs.len().saturating_sub(1));
+        let (_, cutoff, _) = seqs.select_nth_unstable(nth);
+        let cutoff_seq = *cutoff;
+        self.prune_up_to(cutoff_seq);
     }
 
     pub fn search_merged(&self, db: &MmapDatabase, req: &SearchRequest) -> SearchResponse {
@@ -56,7 +123,8 @@ impl DeltaLayer {
         let mut added_new = 0usize;
         let mut removed_from_base = 0usize;
 
-        for hit in self.upserts.values() {
+        for entry in self.upserts.values() {
+            let hit = &entry.hit;
             let is_dir = hit.kind == "folder";
             if matches_raw_entry(req, &hit.path, &hit.name, is_dir, hit.size)
                 && seen.insert(hit.path.clone())
@@ -66,7 +134,7 @@ impl DeltaLayer {
             }
         }
         for hit in base.hits {
-            if self.tombstones.contains(&hit.path) {
+            if self.tombstones.contains_key(&hit.path) {
                 removed_from_base += 1;
                 continue;
             }
@@ -175,5 +243,118 @@ mod tests {
         assert_eq!(res.hits.len(), 2);
         assert_eq!(res.hits[0].name, "apple.md");
         assert_eq!(res.hits[1].name, "sdfegdsappefasdx.json");
+    }
+
+    #[test]
+    fn delta_prunes_only_entries_up_to_compaction_seq() {
+        let mut delta = DeltaLayer::default();
+        delta.upsert(SearchHit {
+            path: "/work/old.txt".to_string(),
+            name: "old.txt".to_string(),
+            kind: "file".to_string(),
+            size: 1,
+            mtime: 1,
+        });
+        delta.remove("/work/deleted-old.txt");
+        let seq_at_start = delta.current_seq();
+
+        delta.upsert(SearchHit {
+            path: "/work/new.txt".to_string(),
+            name: "new.txt".to_string(),
+            kind: "file".to_string(),
+            size: 2,
+            mtime: 2,
+        });
+        delta.remove("/work/deleted-new.txt");
+
+        delta.prune_up_to(seq_at_start);
+        assert_eq!(delta.len(), 2);
+
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("prune.lfdb");
+        let entries = vec![
+            InputEntry {
+                parent_id: ROOT_PARENT,
+                name: "/work".to_string(),
+                is_dir: true,
+                is_hidden: false,
+                size: 0,
+                mtime_secs: 1,
+            },
+            InputEntry {
+                parent_id: 0,
+                name: "deleted-new.txt".to_string(),
+                is_dir: false,
+                is_hidden: false,
+                size: 1,
+                mtime_secs: 1,
+            },
+        ];
+        write_database(&db_path, &["/work".to_string()], &entries).unwrap();
+        let db = MmapDatabase::open(&db_path).unwrap();
+
+        let res_new = delta.search_merged(
+            &db,
+            &SearchRequest {
+                query: "new".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(res_new.hits.len(), 1);
+        assert_eq!(res_new.hits[0].name, "new.txt");
+
+        let res_old = delta.search_merged(
+            &db,
+            &SearchRequest {
+                query: "old".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(res_old.hits.len(), 0);
+    }
+
+    #[test]
+    fn delta_caps_entries_at_max_limit_evicting_oldest() {
+        let mut delta = DeltaLayer::with_max_entries(5);
+        for i in 0..12 {
+            delta.upsert(SearchHit {
+                path: format!("/work/file-{i}.txt"),
+                name: format!("file-{i}.txt"),
+                kind: "file".to_string(),
+                size: i as u64,
+                mtime: i as i64,
+            });
+        }
+        assert!(delta.len() <= 5, "len={}", delta.len());
+
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("cap.lfdb");
+        let entries = vec![InputEntry {
+            parent_id: ROOT_PARENT,
+            name: "/work".to_string(),
+            is_dir: true,
+            is_hidden: false,
+            size: 0,
+            mtime_secs: 1,
+        }];
+        write_database(&db_path, &["/work".to_string()], &entries).unwrap();
+        let db = MmapDatabase::open(&db_path).unwrap();
+
+        let latest = delta.search_merged(
+            &db,
+            &SearchRequest {
+                query: "file-11".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(latest.hits.len(), 1);
+        let oldest = delta.search_merged(
+            &db,
+            &SearchRequest {
+                query: "file-0".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(oldest.hits.len(), 0);
     }
 }
