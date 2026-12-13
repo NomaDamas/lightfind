@@ -3,7 +3,7 @@ use memmap2::Mmap;
 use roaring::RoaringBitmap;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -131,107 +131,126 @@ pub fn write_database(
     let node_count = entries.len() as u32;
     let mut file_count = 0u32;
     let mut folder_count = 0u32;
-
-    let mut names_buf: Vec<u8> = Vec::with_capacity(entries.len() * 24);
-    let mut hot_nodes: Vec<HotNode> = Vec::with_capacity(entries.len());
-    let mut cold_meta: Vec<ColdMeta> = Vec::with_capacity(entries.len());
-    let mut gram_map: HashMap<u64, RoaringBitmap> = HashMap::new();
-    let mut gram_scratch: Vec<u64> = Vec::with_capacity(64);
-
-    for (idx, entry) in entries.iter().enumerate() {
-        let id = idx as u32;
+    let mut names_len = 0u64;
+    for entry in entries {
         if entry.is_dir {
             folder_count += 1;
         } else {
             file_count += 1;
         }
-        let name_bytes = entry.name.as_bytes();
-        let name_off = names_buf.len() as u32;
-        let name_len = name_bytes.len().min(u16::MAX as usize) as u16;
-        names_buf.extend_from_slice(&name_bytes[..name_len as usize]);
-
-        let mut flags = 0u16;
-        if entry.is_dir {
-            flags |= FLAG_IS_DIR;
-        }
-        if entry.is_hidden {
-            flags |= FLAG_IS_HIDDEN;
-        }
-        hot_nodes.push(HotNode {
-            parent_id: entry.parent_id,
-            name_off,
-            name_len,
-            flags,
-        });
-        cold_meta.push(ColdMeta {
-            size: entry.size,
-            mtime_secs: entry.mtime_secs,
-        });
-
-        let norm = normalize_key(logical_name(&entry.name));
-        extract_grams_into(&norm, &mut gram_scratch);
-        for &g in &gram_scratch {
-            gram_map.entry(g).or_default().insert(id);
-        }
-    }
-
-    let mut sorted_grams: Vec<(u64, RoaringBitmap)> = gram_map.into_iter().collect();
-    sorted_grams.sort_unstable_by_key(|(g, _)| *g);
-
-    let mut postings_buf: Vec<u8> = Vec::new();
-    let mut gram_dir: Vec<GramDirEntry> = Vec::with_capacity(sorted_grams.len());
-    for (gram, bitmap) in sorted_grams {
-        let off = postings_buf.len() as u64;
-        let count = bitmap.len() as u32;
-        bitmap.serialize_into(&mut postings_buf)?;
-        let len = (postings_buf.len() as u64 - off) as u32;
-        gram_dir.push(GramDirEntry {
-            gram,
-            offset: off,
-            len,
-            count,
-        });
-    }
-
-    let mut roots_buf: Vec<u8> = Vec::new();
-    roots_buf.extend_from_slice(&(roots.len() as u32).to_le_bytes());
-    for root in roots {
-        let b = root.as_bytes();
-        roots_buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
-        roots_buf.extend_from_slice(b);
+        names_len += entry.name.len().min(u16::MAX as usize) as u64;
     }
 
     let nodes_offset = HEADER_SIZE as u64;
-    let meta_offset = pad8(nodes_offset + (hot_nodes.len() * HOT_NODE_SIZE) as u64);
-    let names_offset = pad8(meta_offset + (cold_meta.len() * COLD_META_SIZE) as u64);
-    let names_len = names_buf.len() as u64;
+    let meta_offset = pad8(nodes_offset + (entries.len() * HOT_NODE_SIZE) as u64);
+    let names_offset = pad8(meta_offset + (entries.len() * COLD_META_SIZE) as u64);
     let grams_dir_offset = pad8(names_offset + names_len);
-    let grams_count = gram_dir.len() as u32;
-    let postings_offset = pad8(grams_dir_offset + (gram_dir.len() * GRAM_DIR_ENTRY_SIZE) as u64);
-    let roots_offset = pad8(postings_offset + postings_buf.len() as u64);
-
-    let header = DatabaseHeader {
-        node_count,
-        file_count,
-        folder_count,
-        nodes_offset,
-        meta_offset,
-        names_offset,
-        names_len,
-        grams_dir_offset,
-        grams_count,
-        postings_offset,
-        roots_offset,
-    };
 
     let tmp_path = path.with_extension("lfdb.tmp");
-    {
+    let header = {
         let file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .open(&tmp_path)?;
         let mut w = BufWriter::with_capacity(1 << 20, file);
+
+        w.write_all(&[0u8; HEADER_SIZE])?;
+        let mut written = HEADER_SIZE as u64;
+
+        let mut name_off = 0u32;
+        for entry in entries {
+            let name_len = entry.name.len().min(u16::MAX as usize) as u16;
+            let mut flags = 0u16;
+            if entry.is_dir {
+                flags |= FLAG_IS_DIR;
+            }
+            if entry.is_hidden {
+                flags |= FLAG_IS_HIDDEN;
+            }
+            w.write_all(&entry.parent_id.to_le_bytes())?;
+            w.write_all(&name_off.to_le_bytes())?;
+            w.write_all(&name_len.to_le_bytes())?;
+            w.write_all(&flags.to_le_bytes())?;
+            written += HOT_NODE_SIZE as u64;
+            name_off = name_off.wrapping_add(name_len as u32);
+        }
+        write_pad(&mut w, &mut written, meta_offset)?;
+
+        for entry in entries {
+            w.write_all(&entry.size.to_le_bytes())?;
+            w.write_all(&entry.mtime_secs.to_le_bytes())?;
+            written += COLD_META_SIZE as u64;
+        }
+        write_pad(&mut w, &mut written, names_offset)?;
+
+        for entry in entries {
+            let name_bytes = entry.name.as_bytes();
+            let name_len = name_bytes.len().min(u16::MAX as usize);
+            w.write_all(&name_bytes[..name_len])?;
+            written += name_len as u64;
+        }
+        write_pad(&mut w, &mut written, grams_dir_offset)?;
+
+        let mut gram_map: HashMap<u64, RoaringBitmap> = HashMap::new();
+        let mut gram_scratch: Vec<u64> = Vec::with_capacity(64);
+        for (idx, entry) in entries.iter().enumerate() {
+            let id = idx as u32;
+            let norm = normalize_key(logical_name(&entry.name));
+            extract_grams_into(&norm, &mut gram_scratch);
+            for &g in &gram_scratch {
+                gram_map.entry(g).or_default().insert(id);
+            }
+        }
+
+        let mut sorted_grams: Vec<(u64, RoaringBitmap)> = gram_map.into_iter().collect();
+        sorted_grams.sort_unstable_by_key(|(g, _)| *g);
+
+        let grams_count = sorted_grams.len() as u32;
+        let postings_offset = pad8(grams_dir_offset + (sorted_grams.len() * GRAM_DIR_ENTRY_SIZE) as u64);
+
+        let mut posting_cursor = 0u64;
+        for (gram, bitmap) in &sorted_grams {
+            let len = bitmap.serialized_size() as u32;
+            let count = bitmap.len() as u32;
+            w.write_all(&gram.to_le_bytes())?;
+            w.write_all(&posting_cursor.to_le_bytes())?;
+            w.write_all(&len.to_le_bytes())?;
+            w.write_all(&count.to_le_bytes())?;
+            written += GRAM_DIR_ENTRY_SIZE as u64;
+            posting_cursor += len as u64;
+        }
+        write_pad(&mut w, &mut written, postings_offset)?;
+
+        for (_, bitmap) in sorted_grams {
+            let expected = bitmap.serialized_size() as u64;
+            bitmap.serialize_into(&mut w)?;
+            written += expected;
+        }
+
+        let roots_offset = pad8(postings_offset + posting_cursor);
+        write_pad(&mut w, &mut written, roots_offset)?;
+
+        w.write_all(&(roots.len() as u32).to_le_bytes())?;
+        for root in roots {
+            let b = root.as_bytes();
+            w.write_all(&(b.len() as u32).to_le_bytes())?;
+            w.write_all(b)?;
+        }
+
+        let header = DatabaseHeader {
+            node_count,
+            file_count,
+            folder_count,
+            nodes_offset,
+            meta_offset,
+            names_offset,
+            names_len,
+            grams_dir_offset,
+            grams_count,
+            postings_offset,
+            roots_offset,
+        };
 
         let mut hdr = [0u8; HEADER_SIZE];
         hdr[0..8].copy_from_slice(MAGIC);
@@ -246,45 +265,13 @@ pub fn write_database(
         hdr[56..64].copy_from_slice(&grams_dir_offset.to_le_bytes());
         hdr[64..72].copy_from_slice(&postings_offset.to_le_bytes());
         hdr[72..80].copy_from_slice(&roots_offset.to_le_bytes());
-        w.write_all(&hdr)?;
 
-        let mut written = HEADER_SIZE as u64;
-        for n in &hot_nodes {
-            w.write_all(&n.parent_id.to_le_bytes())?;
-            w.write_all(&n.name_off.to_le_bytes())?;
-            w.write_all(&n.name_len.to_le_bytes())?;
-            w.write_all(&n.flags.to_le_bytes())?;
-            written += HOT_NODE_SIZE as u64;
-        }
-        write_pad(&mut w, &mut written, meta_offset)?;
-
-        for m in &cold_meta {
-            w.write_all(&m.size.to_le_bytes())?;
-            w.write_all(&m.mtime_secs.to_le_bytes())?;
-            written += COLD_META_SIZE as u64;
-        }
-        write_pad(&mut w, &mut written, names_offset)?;
-
-        w.write_all(&names_buf)?;
-        written += names_buf.len() as u64;
-        write_pad(&mut w, &mut written, grams_dir_offset)?;
-
-        for g in &gram_dir {
-            w.write_all(&g.gram.to_le_bytes())?;
-            w.write_all(&g.offset.to_le_bytes())?;
-            w.write_all(&g.len.to_le_bytes())?;
-            w.write_all(&g.count.to_le_bytes())?;
-            written += GRAM_DIR_ENTRY_SIZE as u64;
-        }
-        write_pad(&mut w, &mut written, postings_offset)?;
-
-        w.write_all(&postings_buf)?;
-        written += postings_buf.len() as u64;
-        write_pad(&mut w, &mut written, roots_offset)?;
-
-        w.write_all(&roots_buf)?;
         w.flush()?;
-    }
+        w.seek(SeekFrom::Start(0))?;
+        w.write_all(&hdr)?;
+        w.flush()?;
+        header
+    };
     std::fs::rename(&tmp_path, path)?;
     Ok(header)
 }

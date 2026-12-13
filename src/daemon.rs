@@ -1,23 +1,68 @@
-use crate::delta::DeltaLayer;
+use crate::delta::{DeltaLayer, DEFAULT_MAX_DELTA_ENTRIES};
 use crate::exclude::ExcludeRules;
-use crate::format::{write_database, MmapDatabase};
+use crate::format::MmapDatabase;
 use crate::query::{SearchHit, SearchRequest, SearchResponse};
 use crate::rank::NodeClassTable;
-use crate::scanner::{clean_path_string, scan_roots};
+use crate::scanner::clean_path_string;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, UNIX_EPOCH};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(windows)]
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 
-const COMPACT_THRESHOLD: usize = 10_000;
+pub const DEFAULT_COMPACT_THRESHOLD: usize = 10_000;
+pub const DEFAULT_COMPACT_COOLDOWN_SECS: u64 = 1_800;
+pub const DEFAULT_LIVENESS_POLL_MS: u64 = 5_000;
+pub const EAGER_CLASS_TABLE_MAX_NODES: u32 = 250_000;
+const COMPACT_REFRESH_CONCURRENCY: &str = "4";
+const COMPACT_SETTLE_WAIT: Duration = Duration::from_millis(250);
+const MIN_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
+const MAX_FAILURE_BACKOFF: Duration = Duration::from_secs(3_600);
+
+#[derive(Debug, Clone)]
+pub struct WatchOptions {
+    pub db_path: PathBuf,
+    pub socket_path: PathBuf,
+    pub excludes: ExcludeRules,
+    pub exclude_from: Option<PathBuf>,
+    pub exclude_hidden: bool,
+    pub quiet: bool,
+    pub compact_threshold: usize,
+    pub compact_cooldown: Duration,
+    pub max_delta_entries: usize,
+    pub liveness_poll: Duration,
+    pub parent_pid: Option<u32>,
+}
+
+impl WatchOptions {
+    pub fn new(db_path: PathBuf, socket_path: PathBuf, excludes: ExcludeRules, quiet: bool) -> Self {
+        Self {
+            db_path,
+            socket_path,
+            excludes,
+            exclude_from: None,
+            exclude_hidden: false,
+            quiet,
+            compact_threshold: DEFAULT_COMPACT_THRESHOLD,
+            compact_cooldown: Duration::from_secs(DEFAULT_COMPACT_COOLDOWN_SECS),
+            max_delta_entries: DEFAULT_MAX_DELTA_ENTRIES,
+            liveness_poll: Duration::from_millis(DEFAULT_LIVENESS_POLL_MS),
+            parent_pid: None,
+        }
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
@@ -38,8 +83,157 @@ pub struct StatsResponse {
 
 struct DaemonState {
     db: MmapDatabase,
-    classes: NodeClassTable,
+    classes: Option<NodeClassTable>,
     delta: DeltaLayer,
+}
+
+struct CompactionSignal {
+    mutex: Mutex<bool>,
+    condvar: Condvar,
+}
+
+impl CompactionSignal {
+    fn new() -> Self {
+        Self {
+            mutex: Mutex::new(false),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn notify(&self) {
+        if let Ok(mut pending) = self.mutex.lock() {
+            *pending = true;
+            self.condvar.notify_all();
+        }
+    }
+
+    fn wait_for_trigger(&self, shutdown: &AtomicBool, timeout: Option<Duration>) {
+        let Ok(mut pending) = self.mutex.lock() else {
+            return;
+        };
+        if shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        if *pending {
+            *pending = false;
+            return;
+        }
+        match timeout {
+            Some(dur) => {
+                let (mut guard, _) = self.condvar.wait_timeout(pending, dur).unwrap();
+                *guard = false;
+            }
+            None => {
+                let mut guard = self.condvar.wait(pending).unwrap();
+                *guard = false;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn release_allocator_memory() {
+    unsafe extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    }
+    // SAFETY: Passing a null zone asks macOS libmalloc to purge empty pages across all zones.
+    unsafe {
+        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn release_allocator_memory() {}
+
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: Signal 0 only checks process existence without delivering a signal.
+    let rc = unsafe { kill(pid as i32, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
+}
+
+#[cfg(windows)]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    unsafe extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut std::ffi::c_void;
+        fn GetExitCodeProcess(process: *mut std::ffi::c_void, exit_code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    // SAFETY: Standard Win32 process handle lifecycle with immediate CloseHandle.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut exit_code);
+        CloseHandle(handle);
+        ok != 0 && exit_code == STILL_ACTIVE
+    }
+}
+
+fn build_classes_if_small(db: &MmapDatabase) -> Option<NodeClassTable> {
+    if db.node_count() <= EAGER_CLASS_TABLE_MAX_NODES {
+        Some(NodeClassTable::build(db))
+    } else {
+        None
+    }
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    path.to_path_buf()
+}
+
+fn collect_internal_paths(
+    db_path: &Path,
+    socket_path: &Path,
+    exclude_from: Option<&Path>,
+) -> HashSet<String> {
+    let mut set = HashSet::new();
+    let tmp_path = db_path.with_extension("lfdb.tmp");
+    for p in [db_path, tmp_path.as_path(), socket_path] {
+        set.insert(clean_path_string(p));
+        set.insert(clean_path_string(&canonicalize_best_effort(p)));
+    }
+    if let Some(ex) = exclude_from {
+        set.insert(clean_path_string(ex));
+        set.insert(clean_path_string(&canonicalize_best_effort(ex)));
+    }
+    set
+}
+
+fn collect_root_variants(roots: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(roots.len() * 2);
+    for r in roots {
+        out.push(r.clone());
+        let canon = clean_path_string(&canonicalize_best_effort(Path::new(r)));
+        if canon != *r {
+            out.push(canon);
+        }
+    }
+    out
 }
 
 pub fn default_socket_path(db_path: &Path) -> PathBuf {
@@ -99,17 +293,28 @@ pub fn query_daemon_stats(socket_path: &Path) -> std::io::Result<StatsResponse> 
     serde_json::from_str(&line).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
-fn handle_fs_event(state: &Arc<RwLock<DaemonState>>, event: Event, excludes: &ExcludeRules, db_path: &Path) {
-    let mut needs_compact = false;
+fn handle_fs_event(
+    state: &Arc<RwLock<DaemonState>>,
+    event: Event,
+    excludes: &ExcludeRules,
+    root_variants: &[String],
+    internal_paths: &HashSet<String>,
+    compact_threshold: usize,
+    compaction_signal: &CompactionSignal,
+) {
+    let mut should_notify = false;
     {
         let mut guard = state.write().unwrap();
         for path in &event.paths {
             let full = clean_path_string(path);
+            if internal_paths.contains(&full) {
+                continue;
+            }
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            if excludes.is_excluded(&full, &name) {
+            if excludes.is_excluded_with_roots(&full, &name, root_variants) {
                 continue;
             }
             match fs::symlink_metadata(path) {
@@ -138,25 +343,144 @@ fn handle_fs_event(state: &Arc<RwLock<DaemonState>>, event: Event, excludes: &Ex
                 }
             }
         }
-        if guard.delta.len() >= COMPACT_THRESHOLD {
-            needs_compact = true;
+        if compact_threshold > 0 && guard.delta.len() >= compact_threshold {
+            should_notify = true;
         }
     }
 
-    if needs_compact {
-        let roots: Vec<PathBuf> = {
-            let guard = state.read().unwrap();
-            guard.db.roots().iter().map(PathBuf::from).collect()
+    if should_notify {
+        compaction_signal.notify();
+    }
+}
+
+fn spawn_refresh_subprocess(
+    exe_path: &Path,
+    db_path: &Path,
+    exclude_from: Option<&Path>,
+    exclude_hidden: bool,
+    shutdown: &AtomicBool,
+) -> bool {
+    let mut cmd = Command::new(exe_path);
+    cmd.arg("refresh")
+        .arg("--db")
+        .arg(db_path)
+        .arg("--concurrency")
+        .arg(COMPACT_REFRESH_CONCURRENCY)
+        .arg("--json")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if exclude_hidden {
+        cmd.arg("--exclude-hidden");
+    }
+    if let Some(ex) = exclude_from
+        && ex.exists()
+    {
+        cmd.arg("--exclude-from").arg(ex);
+    }
+
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+fn failure_backoff(base_cooldown: Duration, consecutive_failures: u32) -> Duration {
+    let base = base_cooldown.max(MIN_FAILURE_BACKOFF);
+    let shift = consecutive_failures.saturating_sub(1).min(4);
+    let mult = 1u32 << shift;
+    base.saturating_mul(mult).min(MAX_FAILURE_BACKOFF)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_compaction_worker(
+    state: Arc<RwLock<DaemonState>>,
+    signal: Arc<CompactionSignal>,
+    shutdown: Arc<AtomicBool>,
+    compacting: Arc<AtomicBool>,
+    db_path: PathBuf,
+    exclude_from: Option<PathBuf>,
+    exclude_hidden: bool,
+    compact_threshold: usize,
+    compact_cooldown: Duration,
+) {
+    let exe_path = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let mut last_attempt: Option<Instant> = None;
+    let mut consecutive_failures: u32 = 0;
+
+    while !shutdown.load(Ordering::SeqCst) {
+        let delta_len = state.read().unwrap().delta.len();
+        if compact_threshold == 0 || delta_len < compact_threshold {
+            signal.wait_for_trigger(&shutdown, None);
+            continue;
+        }
+
+        let required_wait = if consecutive_failures > 0 {
+            failure_backoff(compact_cooldown, consecutive_failures)
+        } else {
+            compact_cooldown
         };
-        let scanned = scan_roots(&roots, excludes);
-        if write_database(db_path, &scanned.roots, &scanned.entries).is_ok()
-            && let Ok(new_db) = MmapDatabase::open(db_path)
-        {
-            let new_classes = NodeClassTable::build(&new_db);
-            let mut guard = state.write().unwrap();
-            guard.db = new_db;
-            guard.classes = new_classes;
-            guard.delta.clear();
+
+        if let Some(prev) = last_attempt {
+            let elapsed = prev.elapsed();
+            if elapsed < required_wait {
+                signal.wait_for_trigger(&shutdown, Some(required_wait - elapsed));
+                continue;
+            }
+        }
+
+        std::thread::sleep(COMPACT_SETTLE_WAIT);
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+
+        let start_seq = state.read().unwrap().delta.current_seq();
+        compacting.store(true, Ordering::SeqCst);
+        let ok = spawn_refresh_subprocess(
+            &exe_path,
+            &db_path,
+            exclude_from.as_deref(),
+            exclude_hidden,
+            &shutdown,
+        );
+        compacting.store(false, Ordering::SeqCst);
+        last_attempt = Some(Instant::now());
+
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+
+        if ok && let Ok(new_db) = MmapDatabase::open(&db_path) {
+            let new_classes = build_classes_if_small(&new_db);
+            {
+                let mut guard = state.write().unwrap();
+                guard.db = new_db;
+                guard.classes = new_classes;
+                guard.delta.prune_up_to(start_seq);
+            }
+            release_allocator_memory();
+            consecutive_failures = 0;
+        } else {
+            consecutive_failures = consecutive_failures.saturating_add(1);
         }
     }
 }
@@ -178,7 +502,7 @@ fn handle_connection<S: Read + Write>(mut stream: S, state: Arc<RwLock<DaemonSta
                 let guard = state.read().unwrap();
                 guard
                     .delta
-                    .search_merged_with_classes(&guard.db, &search_req, Some(&guard.classes))
+                    .search_merged_with_classes(&guard.db, &search_req, guard.classes.as_ref())
             };
             for hit in &res.hits {
                 if let Ok(j) = serde_json::to_string(hit) {
@@ -209,57 +533,183 @@ fn handle_connection<S: Read + Write>(mut stream: S, state: Arc<RwLock<DaemonSta
     }
 }
 
+#[cfg(unix)]
+fn socket_identity(path: &Path) -> Option<(u64, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(unix)]
+fn wake_listener(socket_path: &Path) {
+    let _ = UnixStream::connect(socket_path);
+}
+
+#[cfg(windows)]
+fn wake_listener(addr: SocketAddr) {
+    let _ = TcpStream::connect(addr);
+}
+
 pub fn run_watch_daemon(
     db_path: PathBuf,
     socket_path: PathBuf,
     excludes: ExcludeRules,
     quiet: bool,
 ) -> std::io::Result<()> {
-    let db = MmapDatabase::open(&db_path)
+    run_watch_daemon_with_options(WatchOptions::new(db_path, socket_path, excludes, quiet))
+}
+
+pub fn run_watch_daemon_with_options(options: WatchOptions) -> std::io::Result<()> {
+    let db = MmapDatabase::open(&options.db_path)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let classes = NodeClassTable::build(&db);
-    let roots: Vec<PathBuf> = db.roots().iter().map(PathBuf::from).collect();
+    let classes = build_classes_if_small(&db);
+    let raw_roots: Vec<String> = db.roots().to_vec();
+    let root_paths: Vec<PathBuf> = raw_roots.iter().map(PathBuf::from).collect();
+    let root_variants = Arc::new(collect_root_variants(&raw_roots));
+    let internal_paths = Arc::new(collect_internal_paths(
+        &options.db_path,
+        &options.socket_path,
+        options.exclude_from.as_deref(),
+    ));
+
     let state = Arc::new(RwLock::new(DaemonState {
         db,
         classes,
-        delta: DeltaLayer::default(),
+        delta: DeltaLayer::with_max_entries(options.max_delta_entries),
     }));
+    release_allocator_memory();
 
-    if socket_path.exists() {
-        let _ = fs::remove_file(&socket_path);
+    if options.socket_path.exists() {
+        let _ = fs::remove_file(&options.socket_path);
     }
-    if let Some(parent) = socket_path.parent() {
+    if let Some(parent) = options.socket_path.parent() {
         fs::create_dir_all(parent)?;
     }
 
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let exited = Arc::new(AtomicBool::new(false));
+    let compacting = Arc::new(AtomicBool::new(false));
+    let compaction_signal = Arc::new(CompactionSignal::new());
+
+    let worker_handle = std::thread::spawn({
+        let state = Arc::clone(&state);
+        let signal = Arc::clone(&compaction_signal);
+        let shutdown = Arc::clone(&shutdown);
+        let compacting = Arc::clone(&compacting);
+        let db_path = options.db_path.clone();
+        let exclude_from = options.exclude_from.clone();
+        let exclude_hidden = options.exclude_hidden;
+        let compact_threshold = options.compact_threshold;
+        let compact_cooldown = options.compact_cooldown;
+        move || {
+            run_compaction_worker(
+                state,
+                signal,
+                shutdown,
+                compacting,
+                db_path,
+                exclude_from,
+                exclude_hidden,
+                compact_threshold,
+                compact_cooldown,
+            );
+        }
+    });
+
     let watch_state = Arc::clone(&state);
-    let watch_db_path = db_path.clone();
-    let watch_excludes = excludes.clone();
+    let watch_excludes = options.excludes.clone();
+    let watch_roots = Arc::clone(&root_variants);
+    let watch_internals = Arc::clone(&internal_paths);
+    let watch_signal = Arc::clone(&compaction_signal);
+    let watch_threshold = options.compact_threshold;
     let mut watcher: RecommendedWatcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
         if let Ok(event) = res {
-            handle_fs_event(&watch_state, event, &watch_excludes, &watch_db_path);
+            handle_fs_event(
+                &watch_state,
+                event,
+                &watch_excludes,
+                &watch_roots,
+                &watch_internals,
+                watch_threshold,
+                &watch_signal,
+            );
         }
     })
     .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-    for root in &roots {
+    for root in &root_paths {
         let _ = watcher.watch(root, RecursiveMode::Recursive);
     }
 
     #[cfg(unix)]
     {
-        let listener = UnixListener::bind(&socket_path)?;
-        if !quiet {
+        let listener = UnixListener::bind(&options.socket_path)?;
+        let expected_socket_id = socket_identity(&options.socket_path);
+
+        let watchdog_shutdown = Arc::clone(&shutdown);
+        let watchdog_exited = Arc::clone(&exited);
+        let watchdog_compacting = Arc::clone(&compacting);
+        let watchdog_signal = Arc::clone(&compaction_signal);
+        let watchdog_db = options.db_path.clone();
+        let watchdog_sock = options.socket_path.clone();
+        let poll_interval = options.liveness_poll.max(Duration::from_millis(50));
+        let parent_pid = options.parent_pid;
+        std::thread::spawn(move || {
+            let mut missing_db_ticks = 0u8;
+            while !watchdog_shutdown.load(Ordering::SeqCst) {
+                std::thread::sleep(poll_interval);
+                if watchdog_shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                if !watchdog_db.exists() {
+                    if watchdog_compacting.load(Ordering::SeqCst) {
+                        missing_db_ticks = missing_db_ticks.saturating_add(1);
+                    } else {
+                        missing_db_ticks = 2;
+                    }
+                } else {
+                    missing_db_ticks = 0;
+                }
+                let sock_lost = expected_socket_id.is_some()
+                    && socket_identity(&watchdog_sock) != expected_socket_id;
+                let parent_dead = parent_pid.is_some_and(|pid| !is_pid_alive(pid));
+
+                if missing_db_ticks >= 2 || sock_lost || parent_dead {
+                    watchdog_shutdown.store(true, Ordering::SeqCst);
+                    watchdog_signal.notify();
+                    if !sock_lost {
+                        wake_listener(&watchdog_sock);
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                    if !watchdog_exited.load(Ordering::SeqCst) {
+                        std::process::exit(0);
+                    }
+                    break;
+                }
+            }
+        });
+
+        if !options.quiet {
             eprintln!(
                 "lightfind watch serving {} on {}",
-                db_path.display(),
-                socket_path.display()
+                options.db_path.display(),
+                options.socket_path.display()
             );
         }
         for stream in listener.incoming() {
+            if shutdown.load(Ordering::SeqCst) {
+                break;
+            }
             let Ok(stream) = stream else { continue };
             let state = Arc::clone(&state);
             std::thread::spawn(move || handle_connection(stream, state));
+        }
+
+        shutdown.store(true, Ordering::SeqCst);
+        compaction_signal.notify();
+        if expected_socket_id.is_some()
+            && socket_identity(&options.socket_path) == expected_socket_id
+        {
+            let _ = fs::remove_file(&options.socket_path);
         }
     }
 
@@ -267,22 +717,142 @@ pub fn run_watch_daemon(
     {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
-        fs::write(&socket_path, addr.to_string())?;
-        if !quiet {
+        let addr_str = addr.to_string();
+        fs::write(&options.socket_path, &addr_str)?;
+
+        let watchdog_shutdown = Arc::clone(&shutdown);
+        let watchdog_exited = Arc::clone(&exited);
+        let watchdog_compacting = Arc::clone(&compacting);
+        let watchdog_signal = Arc::clone(&compaction_signal);
+        let watchdog_db = options.db_path.clone();
+        let watchdog_sock = options.socket_path.clone();
+        let expected_addr = addr_str.clone();
+        let poll_interval = options.liveness_poll.max(Duration::from_millis(50));
+        let parent_pid = options.parent_pid;
+        std::thread::spawn(move || {
+            let mut missing_db_ticks = 0u8;
+            while !watchdog_shutdown.load(Ordering::SeqCst) {
+                std::thread::sleep(poll_interval);
+                if watchdog_shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                if !watchdog_db.exists() {
+                    if watchdog_compacting.load(Ordering::SeqCst) {
+                        missing_db_ticks = missing_db_ticks.saturating_add(1);
+                    } else {
+                        missing_db_ticks = 2;
+                    }
+                } else {
+                    missing_db_ticks = 0;
+                }
+                let sock_lost = fs::read_to_string(&watchdog_sock)
+                    .map(|s| s.trim() != expected_addr)
+                    .unwrap_or(true);
+                let parent_dead = parent_pid.is_some_and(|pid| !is_pid_alive(pid));
+
+                if missing_db_ticks >= 2 || sock_lost || parent_dead {
+                    watchdog_shutdown.store(true, Ordering::SeqCst);
+                    watchdog_signal.notify();
+                    wake_listener(addr);
+                    std::thread::sleep(Duration::from_millis(250));
+                    if !watchdog_exited.load(Ordering::SeqCst) {
+                        std::process::exit(0);
+                    }
+                    break;
+                }
+            }
+        });
+
+        if !options.quiet {
             eprintln!(
                 "lightfind watch serving {} on {} ({})",
-                db_path.display(),
-                socket_path.display(),
+                options.db_path.display(),
+                options.socket_path.display(),
                 addr
             );
         }
         for stream in listener.incoming() {
+            if shutdown.load(Ordering::SeqCst) {
+                break;
+            }
             let Ok(stream) = stream else { continue };
             let state = Arc::clone(&state);
             std::thread::spawn(move || handle_connection(stream, state));
         }
+
+        shutdown.store(true, Ordering::SeqCst);
+        compaction_signal.notify();
+        if fs::read_to_string(&options.socket_path)
+            .map(|s| s.trim() == addr_str)
+            .unwrap_or(false)
+        {
+            let _ = fs::remove_file(&options.socket_path);
+        }
     }
 
     drop(watcher);
+    let _ = worker_handle.join();
+    exited.store(true, Ordering::SeqCst);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::{write_database, InputEntry, ROOT_PARENT};
+    use tempfile::tempdir;
+
+    #[test]
+    fn internal_paths_filter_ignores_db_tmp_socket_and_exclude_file() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("idx.lfdb");
+        let tmp = db.with_extension("lfdb.tmp");
+        let sock = dir.path().join("idx.sock");
+        let ex = dir.path().join("excludes.txt");
+        fs::write(&db, "x").unwrap();
+        fs::write(&ex, "node_modules\n").unwrap();
+
+        let internal = collect_internal_paths(&db, &sock, Some(&ex));
+        assert!(internal.contains(&clean_path_string(&db)));
+        assert!(internal.contains(&clean_path_string(&tmp)));
+        assert!(internal.contains(&clean_path_string(&sock)));
+        assert!(internal.contains(&clean_path_string(&ex)));
+        assert!(internal.contains(&clean_path_string(&canonicalize_best_effort(&tmp))));
+    }
+
+    #[test]
+    fn failure_backoff_grows_exponentially_and_caps() {
+        assert_eq!(failure_backoff(Duration::from_secs(10), 1), Duration::from_secs(10));
+        assert_eq!(failure_backoff(Duration::from_secs(10), 2), Duration::from_secs(20));
+        assert_eq!(failure_backoff(Duration::from_secs(10), 3), Duration::from_secs(40));
+        assert_eq!(failure_backoff(Duration::from_secs(1800), 10), MAX_FAILURE_BACKOFF);
+        assert_eq!(failure_backoff(Duration::from_secs(0), 1), MIN_FAILURE_BACKOFF);
+    }
+
+    #[test]
+    fn build_classes_is_eager_only_for_small_databases() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("small.lfdb");
+        let entries = vec![
+            InputEntry {
+                parent_id: ROOT_PARENT,
+                name: "/root".to_string(),
+                is_dir: true,
+                is_hidden: false,
+                size: 0,
+                mtime_secs: 1,
+            },
+            InputEntry {
+                parent_id: 0,
+                name: "a.txt".to_string(),
+                is_dir: false,
+                is_hidden: false,
+                size: 1,
+                mtime_secs: 1,
+            },
+        ];
+        write_database(&db_path, &["/root".to_string()], &entries).unwrap();
+        let db = MmapDatabase::open(&db_path).unwrap();
+        assert!(build_classes_if_small(&db).is_some());
+    }
 }

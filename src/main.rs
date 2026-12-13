@@ -1,7 +1,10 @@
 use clap::{Parser, Subcommand};
 use lightfind::daemon::{
-    default_socket_path, query_daemon_search, query_daemon_stats, run_watch_daemon, StatsResponse,
+    default_socket_path, query_daemon_search, query_daemon_stats, run_watch_daemon_with_options,
+    StatsResponse, WatchOptions, DEFAULT_COMPACT_COOLDOWN_SECS, DEFAULT_COMPACT_THRESHOLD,
+    DEFAULT_LIVENESS_POLL_MS,
 };
+use lightfind::delta::DEFAULT_MAX_DELTA_ENTRIES;
 use lightfind::exclude::ExcludeRules;
 use lightfind::format::{write_database, MmapDatabase};
 use lightfind::query::{rank_search_hits, search_database, SearchHit, SearchRequest, SortKey};
@@ -10,7 +13,7 @@ use lightfind::scanner::scan_roots;
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(name = "lightfind", version, about = "Light-speed, lightweight mmap trigram file-name search engine")]
@@ -99,6 +102,16 @@ enum Commands {
         exclude_from: Option<PathBuf>,
         #[arg(long = "exclude-hidden")]
         exclude_hidden: bool,
+        #[arg(long = "compact-threshold", default_value_t = DEFAULT_COMPACT_THRESHOLD)]
+        compact_threshold: usize,
+        #[arg(long = "compact-cooldown-secs", default_value_t = DEFAULT_COMPACT_COOLDOWN_SECS)]
+        compact_cooldown_secs: u64,
+        #[arg(long = "max-delta-entries", default_value_t = DEFAULT_MAX_DELTA_ENTRIES)]
+        max_delta_entries: usize,
+        #[arg(long = "liveness-poll-ms", default_value_t = DEFAULT_LIVENESS_POLL_MS)]
+        liveness_poll_ms: u64,
+        #[arg(long = "parent-pid")]
+        parent_pid: Option<u32>,
         #[arg(long = "quiet")]
         quiet: bool,
     },
@@ -322,6 +335,11 @@ fn main() {
             socket,
             exclude_from,
             exclude_hidden,
+            compact_threshold,
+            compact_cooldown_secs,
+            max_delta_entries,
+            liveness_poll_ms,
+            parent_pid,
             quiet,
         } => {
             let sock = socket.unwrap_or_else(|| default_socket_path(&db));
@@ -330,7 +348,20 @@ fn main() {
             if let Some(ref file) = exclude_from {
                 let _ = excludes.load_exclude_from_file(file);
             }
-            if let Err(e) = run_watch_daemon(db, sock, excludes, quiet) {
+            let options = WatchOptions {
+                db_path: db,
+                socket_path: sock,
+                excludes,
+                exclude_from,
+                exclude_hidden,
+                quiet,
+                compact_threshold,
+                compact_cooldown: Duration::from_secs(compact_cooldown_secs),
+                max_delta_entries,
+                liveness_poll: Duration::from_millis(liveness_poll_ms),
+                parent_pid,
+            };
+            if let Err(e) = run_watch_daemon_with_options(options) {
                 eprintln!("lightfind watch: {e}");
                 std::process::exit(1);
             }
