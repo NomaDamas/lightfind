@@ -6,8 +6,10 @@ use crate::grams::{
 };
 use crate::query::lookup_term_bitmap;
 use crate::rank::is_noise_path_with_roots;
+use crate::scanner::clean_path_string;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 
 pub const DEFAULT_IDF_LIMIT: usize = 15;
 pub const DEFAULT_MAX_DF_RATIO: f64 = 0.5;
@@ -175,9 +177,9 @@ fn prepare_scope_prefixes(scope: Option<&str>) -> Vec<String> {
     let Some(raw) = scope else {
         return Vec::new();
     };
-    let mut raw_variants = vec![raw.to_string()];
+    let mut raw_variants = vec![clean_path_string(Path::new(raw))];
     if let Ok(canon) = std::fs::canonicalize(raw) {
-        let s = canon.to_string_lossy().into_owned();
+        let s = clean_path_string(&canon);
         if !raw_variants.contains(&s) {
             raw_variants.push(s);
         }
@@ -540,5 +542,11 @@ mod tests {
             },
         );
         assert_eq!(resp.hits.len(), 2);
+    }
+
+    #[test]
+    fn scope_prefix_strips_windows_verbatim_prefix() {
+        let prefixes = prepare_scope_prefixes(Some(r"\\?\C:\Users\Finance\"));
+        assert_eq!(prefixes, vec![r"c:\users\finance".to_string()]);
     }
 }
