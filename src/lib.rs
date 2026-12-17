@@ -1,8 +1,10 @@
+pub mod builder;
 pub mod daemon;
 pub mod delta;
 pub mod exclude;
 pub mod format;
 pub mod grams;
+pub mod qos;
 pub mod query;
 pub mod rank;
 pub mod refresh;

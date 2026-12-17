@@ -691,3 +691,73 @@ fn watch_self_exits_when_socket_is_removed_or_parent_dies() {
     let _ = child2.wait();
     assert!(exited2, "watch daemon did not self-exit when parent pid was gone");
 }
+
+#[test]
+fn cli_index_reuses_existing_db_incrementally_and_refresh_supports_root_updates() {
+    let dir = tempdir().unwrap();
+    let drive = dir.path().join("drive");
+    let sub_a = drive.join("sub_a");
+    let sub_b = drive.join("sub_b");
+    fs::create_dir_all(&sub_a).unwrap();
+    fs::create_dir_all(&sub_b).unwrap();
+    fs::write(sub_a.join("alpha-memo.md"), "a").unwrap();
+    fs::write(sub_b.join("beta-plan.pdf"), "b").unwrap();
+
+    let db = dir.path().join("inc-roots.lfdb");
+
+    let first = Command::new(bin())
+        .args([
+            "index",
+            "--db",
+            db.to_str().unwrap(),
+            "--include",
+            sub_a.to_str().unwrap(),
+            "--memory-budget-mb",
+            "16",
+        ])
+        .output()
+        .unwrap();
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+
+    let second = Command::new(bin())
+        .args([
+            "index",
+            "--db",
+            db.to_str().unwrap(),
+            "--include",
+            sub_a.to_str().unwrap(),
+            "--memory-budget-mb",
+            "16",
+        ])
+        .output()
+        .unwrap();
+    assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
+    let second_out = String::from_utf8_lossy(&second.stdout);
+    assert!(second_out.contains("rewritten=false"), "second={second_out}");
+
+    let expanded = Command::new(bin())
+        .args([
+            "refresh",
+            "--db",
+            db.to_str().unwrap(),
+            "--include",
+            drive.to_str().unwrap(),
+            "--memory-budget-mb",
+            "16",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(expanded.status.success(), "{}", String::from_utf8_lossy(&expanded.stderr));
+    let expanded_json: serde_json::Value = serde_json::from_slice(&expanded.stdout).unwrap();
+    assert_eq!(expanded_json["rewritten"].as_bool(), Some(true));
+    assert!(expanded_json["reused_dirs"].as_u64().unwrap_or(0) >= 1, "expanded={expanded_json}");
+    assert_eq!(expanded_json["reused_files"].as_u64(), Some(1), "expanded={expanded_json}");
+    assert_eq!(expanded_json["files"].as_u64(), Some(2), "expanded={expanded_json}");
+
+    let search = Command::new(bin())
+        .args(["search", "--db", db.to_str().unwrap(), "--", "beta-plan"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&search.stdout).contains("beta-plan.pdf"));
+}
