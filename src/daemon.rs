@@ -1,6 +1,8 @@
+use crate::builder::STAGING_DIR_PREFIX;
 use crate::delta::{DeltaLayer, DEFAULT_MAX_DELTA_ENTRIES};
 use crate::exclude::ExcludeRules;
 use crate::format::MmapDatabase;
+use crate::qos::release_allocator_memory;
 use crate::query::{SearchHit, SearchRequest, SearchResponse};
 use crate::rank::NodeClassTable;
 use crate::scanner::clean_path_string;
@@ -26,7 +28,7 @@ pub const DEFAULT_COMPACT_THRESHOLD: usize = 10_000;
 pub const DEFAULT_COMPACT_COOLDOWN_SECS: u64 = 1_800;
 pub const DEFAULT_LIVENESS_POLL_MS: u64 = 5_000;
 pub const EAGER_CLASS_TABLE_MAX_NODES: u32 = 250_000;
-const COMPACT_REFRESH_CONCURRENCY: &str = "4";
+const COMPACT_REFRESH_CONCURRENCY: &str = "2";
 const COMPACT_SETTLE_WAIT: Duration = Duration::from_millis(250);
 const MIN_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
 const MAX_FAILURE_BACKOFF: Duration = Duration::from_secs(3_600);
@@ -130,20 +132,6 @@ impl CompactionSignal {
         }
     }
 }
-
-#[cfg(target_os = "macos")]
-fn release_allocator_memory() {
-    unsafe extern "C" {
-        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
-    }
-    // SAFETY: Passing a null zone asks macOS libmalloc to purge empty pages across all zones.
-    unsafe {
-        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn release_allocator_memory() {}
 
 #[cfg(unix)]
 fn is_pid_alive(pid: u32) -> bool {
@@ -307,7 +295,9 @@ fn handle_fs_event(
         let mut guard = state.write().unwrap();
         for path in &event.paths {
             let full = clean_path_string(path);
-            if internal_paths.contains(&full) {
+            if internal_paths.contains(&full)
+                || full.split(['/', '\\']).any(|seg| seg.starts_with(STAGING_DIR_PREFIX))
+            {
                 continue;
             }
             let name = path

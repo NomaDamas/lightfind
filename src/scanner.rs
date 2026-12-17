@@ -1,5 +1,10 @@
+use crate::builder::StreamingDatabaseBuilder;
 use crate::exclude::ExcludeRules;
-use crate::format::{InputEntry, ROOT_PARENT};
+use crate::format::{DatabaseHeader, FormatError, InputEntry, ROOT_PARENT};
+use crate::qos::{
+    effective_concurrency, memory_budget_bytes, DEFAULT_GENTLE_CONCURRENCY,
+    DEFAULT_MEMORY_BUDGET_MB,
+};
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::fs;
@@ -16,6 +21,23 @@ use std::os::windows::fs::MetadataExt;
 pub struct ScanResult {
     pub roots: Vec<String>,
     pub entries: Vec<InputEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScanOptions {
+    pub concurrency: usize,
+    pub memory_budget_mb: usize,
+    pub background: bool,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self {
+            concurrency: DEFAULT_GENTLE_CONCURRENCY,
+            memory_budget_mb: DEFAULT_MEMORY_BUDGET_MB,
+            background: true,
+        }
+    }
 }
 
 struct ScannedChild {
@@ -186,6 +208,127 @@ pub fn scan_roots(roots: &[PathBuf], excludes: &ExcludeRules) -> ScanResult {
     }
 }
 
+pub fn scan_roots_to_database(
+    db_path: &Path,
+    roots: &[PathBuf],
+    excludes: &ExcludeRules,
+    options: &ScanOptions,
+) -> Result<DatabaseHeader, FormatError> {
+    let concurrency = effective_concurrency(options.concurrency);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(concurrency)
+        .build()
+        .map_err(|e| FormatError::Io(std::io::Error::other(e.to_string())))?;
+
+    let mut builder =
+        StreamingDatabaseBuilder::new(db_path, memory_budget_bytes(options.memory_budget_mb))?;
+    let visited: Mutex<HashSet<DirKey>> = Mutex::new(HashSet::with_capacity(16_384));
+    let mut root_strings: Vec<String> = Vec::with_capacity(roots.len());
+    let mut pending: Vec<(u32, PathBuf)> = Vec::new();
+
+    for root in roots {
+        let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        let meta = match fs::metadata(&canonical) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let root_str = clean_path_string(&canonical);
+        let key = dir_key(&canonical, &meta);
+        if !visited.lock().unwrap().insert(key) {
+            continue;
+        }
+        let is_dir = meta.is_dir();
+        let id = builder.push_entry(
+            ROOT_PARENT,
+            &root_str,
+            is_dir,
+            false,
+            if is_dir { 0 } else { meta.len() },
+            mtime_from_meta(&meta),
+        )?;
+        root_strings.push(root_str.clone());
+        if is_dir {
+            pending.push((id, PathBuf::from(root_str)));
+        }
+    }
+
+    let batch_size = (concurrency * 16).clamp(16, 64);
+    let mut batch: Vec<(u32, PathBuf)> = Vec::with_capacity(batch_size);
+
+    while !pending.is_empty() {
+        batch.clear();
+        let take = pending.len().min(batch_size);
+        let split_at = pending.len() - take;
+        batch.extend(pending.drain(split_at..));
+
+        let wave: Vec<(u32, Vec<ScannedChild>)> = pool.install(|| {
+            batch
+                .par_iter()
+                .filter_map(|(parent_id, dir_path)| {
+                    let rd = fs::read_dir(dir_path).ok()?;
+                    let mut children = Vec::new();
+                    for item in rd.flatten() {
+                        let file_name = item.file_name();
+                        let name = file_name.to_string_lossy().into_owned();
+                        let full_path = item.path();
+                        let full_str = clean_path_string(&full_path);
+                        if excludes.is_excluded_with_roots(&full_str, &name, &root_strings) {
+                            continue;
+                        }
+                        let meta = match fs::symlink_metadata(&full_path) {
+                            Ok(m) => m,
+                            Err(_) => continue,
+                        };
+                        let reparse = is_reparse_or_symlink(&meta);
+                        let is_dir = !reparse && meta.is_dir();
+                        if is_dir {
+                            let key = dir_key(&full_path, &meta);
+                            if !visited.lock().unwrap().insert(key) {
+                                continue;
+                            }
+                        }
+                        let is_hidden = is_hidden_entry(&name, &meta);
+                        children.push(ScannedChild {
+                            full_path,
+                            name,
+                            is_dir,
+                            is_hidden,
+                            size: if is_dir { 0 } else { meta.len() },
+                            mtime_secs: mtime_from_meta(&meta),
+                        });
+                    }
+                    Some((*parent_id, children))
+                })
+                .collect()
+        });
+
+        for (parent_id, children) in wave {
+            for child in children {
+                let id = builder.push_entry(
+                    parent_id,
+                    &child.name,
+                    child.is_dir,
+                    child.is_hidden,
+                    child.size,
+                    child.mtime_secs,
+                )?;
+                if child.is_dir {
+                    pending.push((id, child.full_path));
+                }
+            }
+        }
+
+        if options.background {
+            std::thread::yield_now();
+        }
+    }
+
+    drop(visited);
+    drop(pending);
+    drop(batch);
+    builder.finish(db_path, &root_strings)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,5 +362,46 @@ mod tests {
         assert_eq!(clean_path_string(p), r"C:\Users\jeffrey\Documents");
         let drive = Path::new(r"\\?\C:\");
         assert_eq!(clean_path_string(drive), r"C:\");
+    }
+
+    #[test]
+    fn streaming_scan_writes_searchable_database_respecting_excludes() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("tree");
+        let sub = root.join("nested").join("deep");
+        let nm = root.join("node_modules");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&nm).unwrap();
+        fs::write(sub.join("보안계획서.pdf"), "data").unwrap();
+        fs::write(nm.join("ignored.js"), "x").unwrap();
+
+        let mut excludes = ExcludeRules::default();
+        excludes.add_basename("node_modules");
+        let db_path = dir.path().join("stream.lfdb");
+
+        let hdr = scan_roots_to_database(
+            &db_path,
+            &[root],
+            &excludes,
+            &ScanOptions {
+                concurrency: 2,
+                memory_budget_mb: 16,
+                background: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(hdr.file_count, 1);
+        assert_eq!(hdr.folder_count, 3);
+
+        let opened = crate::format::MmapDatabase::open(&db_path).unwrap();
+        let res = crate::query::search_database(
+            &opened,
+            &crate::query::SearchRequest {
+                query: "ㅂㅇㄱㅎ".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(res.hits.len(), 1);
+        assert_eq!(res.hits[0].name, "보안계획서.pdf");
     }
 }

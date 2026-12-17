@@ -1,3 +1,4 @@
+use crate::builder::STAGING_DIR_PREFIX;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -123,6 +124,9 @@ impl ExcludeRules {
     }
 
     pub fn is_excluded_with_roots(&self, full_path: &str, basename: &str, roots: &[String]) -> bool {
+        if basename.starts_with(STAGING_DIR_PREFIX) {
+            return true;
+        }
         if !self.fixed_full_paths.is_empty() && self.matches_fixed_full_path(full_path) {
             return true;
         }

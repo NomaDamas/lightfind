@@ -12,10 +12,10 @@ pub const ROOT_PARENT: u32 = u32::MAX;
 pub const FLAG_IS_DIR: u16 = 1 << 0;
 pub const FLAG_IS_HIDDEN: u16 = 1 << 1;
 
-const HEADER_SIZE: usize = 80;
-const HOT_NODE_SIZE: usize = 12;
-const COLD_META_SIZE: usize = 16;
-const GRAM_DIR_ENTRY_SIZE: usize = 24;
+pub(crate) const HEADER_SIZE: usize = 80;
+pub(crate) const HOT_NODE_SIZE: usize = 12;
+pub(crate) const COLD_META_SIZE: usize = 16;
+pub(crate) const GRAM_DIR_ENTRY_SIZE: usize = 24;
 
 #[derive(Debug, Error)]
 pub enum FormatError {
@@ -348,6 +348,10 @@ impl MmapDatabase {
 
     pub fn roots(&self) -> &[String] {
         &self.roots
+    }
+
+    pub fn advise_dontneed(&self) {
+        crate::qos::advise_mmap_dontneed(self.mmap.as_ptr(), self.mmap.len());
     }
 
     #[inline]

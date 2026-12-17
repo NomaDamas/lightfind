@@ -6,10 +6,14 @@ use lightfind::daemon::{
 };
 use lightfind::delta::DEFAULT_MAX_DELTA_ENTRIES;
 use lightfind::exclude::ExcludeRules;
-use lightfind::format::{write_database, MmapDatabase};
+use lightfind::format::MmapDatabase;
+use lightfind::qos::{
+    apply_background_qos, effective_concurrency, DEFAULT_GENTLE_CONCURRENCY,
+    DEFAULT_MEMORY_BUDGET_MB,
+};
 use lightfind::query::{rank_search_hits, search_database, SearchHit, SearchRequest, SortKey};
-use lightfind::refresh::refresh_database;
-use lightfind::scanner::scan_roots;
+use lightfind::refresh::{refresh_database_with_options, RefreshOptions};
+use lightfind::scanner::{scan_roots_to_database, ScanOptions};
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -39,12 +43,20 @@ enum Commands {
         exclude_hidden: bool,
         #[arg(long = "no-default-excludes")]
         no_default_excludes: bool,
-        #[arg(long = "concurrency", default_value_t = 0)]
+        #[arg(long = "concurrency", default_value_t = DEFAULT_GENTLE_CONCURRENCY)]
         concurrency: usize,
+        #[arg(long = "memory-budget-mb", default_value_t = DEFAULT_MEMORY_BUDGET_MB)]
+        memory_budget_mb: usize,
+        #[arg(long = "foreground")]
+        foreground: bool,
+        #[arg(long = "full")]
+        full: bool,
     },
     Refresh {
         #[arg(short = 'd', long = "db")]
         db: PathBuf,
+        #[arg(short = 'i', long = "include")]
+        include: Vec<PathBuf>,
         #[arg(long = "exclude-path")]
         exclude_path: Vec<String>,
         #[arg(long = "exclude-name")]
@@ -55,8 +67,12 @@ enum Commands {
         exclude_hidden: bool,
         #[arg(long = "no-default-excludes")]
         no_default_excludes: bool,
-        #[arg(long = "concurrency", default_value_t = 0)]
+        #[arg(long = "concurrency", default_value_t = DEFAULT_GENTLE_CONCURRENCY)]
         concurrency: usize,
+        #[arg(long = "memory-budget-mb", default_value_t = DEFAULT_MEMORY_BUDGET_MB)]
+        memory_budget_mb: usize,
+        #[arg(long = "foreground")]
+        foreground: bool,
         #[arg(long = "full")]
         full: bool,
         #[arg(short = 'j', long = "json")]
@@ -145,7 +161,13 @@ fn main() {
             exclude_hidden,
             no_default_excludes,
             concurrency,
+            memory_budget_mb,
+            foreground,
+            full,
         } => {
+            if !foreground {
+                apply_background_qos();
+            }
             let t0 = Instant::now();
             let mut excludes = if no_default_excludes {
                 ExcludeRules::default()
@@ -165,26 +187,45 @@ fn main() {
                 eprintln!("lightfind index: failed to read --exclude-from: {e}");
                 std::process::exit(1);
             }
-            let scanned = if concurrency > 0 {
-                match rayon::ThreadPoolBuilder::new().num_threads(concurrency).build() {
-                    Ok(pool) => pool.install(|| scan_roots(&include, &excludes)),
-                    Err(_) => scan_roots(&include, &excludes),
-                }
-            } else {
-                scan_roots(&include, &excludes)
-            };
-            let scan_secs = t0.elapsed().as_secs_f64();
-            let t1 = Instant::now();
-            match write_database(&db, &scanned.roots, &scanned.entries) {
-                Ok(hdr) => {
-                    let save_secs = t1.elapsed().as_secs_f64();
+            let threads = effective_concurrency(concurrency);
+            if !full && db.exists() {
+                let inc_opts = RefreshOptions {
+                    include_override: Some(include.clone()),
+                    concurrency: threads,
+                    force_full: false,
+                    memory_budget_mb,
+                    background: !foreground,
+                };
+                if let Ok(stats) = refresh_database_with_options(&db, &excludes, &inc_opts) {
                     println!(
-                        "indexed {} files, {} folders ({} grams) in {:.2}s (saved in {:.2}s) -> {}",
+                        "indexed {} files, {} folders (reused {}/{} dirs; rescanned {} dirs; rewritten={}) in {:.2}s -> {}",
+                        stats.files,
+                        stats.folders,
+                        stats.reused_dirs,
+                        stats.reused_dirs + stats.rescanned_dirs,
+                        stats.rescanned_dirs,
+                        stats.rewritten,
+                        stats.elapsed_secs,
+                        db.display()
+                    );
+                    return;
+                }
+            }
+
+            let scan_opts = ScanOptions {
+                concurrency: threads,
+                memory_budget_mb,
+                background: !foreground,
+            };
+            match scan_roots_to_database(&db, &include, &excludes, &scan_opts) {
+                Ok(hdr) => {
+                    let elapsed = t0.elapsed().as_secs_f64();
+                    println!(
+                        "indexed {} files, {} folders ({} grams) in {:.2}s -> {}",
                         hdr.file_count,
                         hdr.folder_count,
                         hdr.grams_count,
-                        scan_secs,
-                        save_secs,
+                        elapsed,
                         db.display()
                     );
                 }
@@ -196,15 +237,21 @@ fn main() {
         }
         Commands::Refresh {
             db,
+            include,
             exclude_path,
             exclude_name,
             exclude_from,
             exclude_hidden,
             no_default_excludes,
             concurrency,
+            memory_budget_mb,
+            foreground,
             full,
             json,
         } => {
+            if !foreground {
+                apply_background_qos();
+            }
             let mut excludes = if no_default_excludes {
                 ExcludeRules::default()
             } else {
@@ -223,7 +270,14 @@ fn main() {
                 eprintln!("lightfind refresh: failed to read --exclude-from: {e}");
                 std::process::exit(1);
             }
-            match refresh_database(&db, &excludes, concurrency, full) {
+            let opts = RefreshOptions {
+                include_override: if include.is_empty() { None } else { Some(include) },
+                concurrency: effective_concurrency(concurrency),
+                force_full: full,
+                memory_budget_mb,
+                background: !foreground,
+            };
+            match refresh_database_with_options(&db, &excludes, &opts) {
                 Ok(stats) => {
                     if json {
                         println!("{}", serde_json::to_string(&stats).unwrap());
