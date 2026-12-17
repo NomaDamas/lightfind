@@ -4,6 +4,7 @@ pub mod delta;
 pub mod exclude;
 pub mod format;
 pub mod grams;
+pub mod idf;
 pub mod qos;
 pub mod query;
 pub mod rank;

@@ -2,6 +2,7 @@ use crate::builder::STAGING_DIR_PREFIX;
 use crate::delta::{DeltaLayer, DEFAULT_MAX_DELTA_ENTRIES};
 use crate::exclude::ExcludeRules;
 use crate::format::MmapDatabase;
+use crate::idf::{idf_search_with_delta, IdfSearchHit, IdfSearchRequest, IdfSearchResponse};
 use crate::qos::release_allocator_memory;
 use crate::query::{SearchHit, SearchRequest, SearchResponse};
 use crate::rank::NodeClassTable;
@@ -70,6 +71,7 @@ impl WatchOptions {
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum DaemonRequest {
     Search(SearchRequest),
+    Idf(IdfSearchRequest),
     Stats,
 }
 
@@ -268,6 +270,65 @@ pub fn query_daemon_search(socket_path: &Path, req: &SearchRequest) -> std::io::
         hits.push(hit);
     }
     Ok(SearchResponse { hits, total })
+}
+
+pub fn query_daemon_idf(
+    socket_path: &Path,
+    req: &IdfSearchRequest,
+) -> std::io::Result<IdfSearchResponse> {
+    let mut stream = connect_daemon(socket_path, Duration::from_secs(30))?;
+    let payload = serde_json::to_string(&DaemonRequest::Idf(req.clone()))?;
+    writeln!(stream, "{payload}")?;
+    stream.flush()?;
+
+    let reader = BufReader::new(stream);
+    let mut hits = Vec::new();
+    let mut total = 0usize;
+    let mut corpus_files = 0usize;
+    let mut term_df = std::collections::BTreeMap::new();
+    let mut saw_done = false;
+    for line in reader.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let val: serde_json::Value = serde_json::from_str(&line)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        if val.get("done").and_then(|v| v.as_bool()) == Some(true) {
+            total = val
+                .get("total")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(hits.len() as u64) as usize;
+            corpus_files = val
+                .get("corpus_files")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            if let Some(obj) = val.get("term_df").and_then(|v| v.as_object()) {
+                for (k, v) in obj {
+                    if let Some(n) = v.as_u64() {
+                        term_df.insert(k.clone(), n as usize);
+                    }
+                }
+            }
+            saw_done = true;
+            break;
+        }
+        let hit: IdfSearchHit = serde_json::from_value(val)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        hits.push(hit);
+    }
+    if !saw_done {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "daemon closed connection before completing idf response",
+        ));
+    }
+    Ok(IdfSearchResponse {
+        hits,
+        total,
+        corpus_files,
+        term_df,
+    })
 }
 
 pub fn query_daemon_stats(socket_path: &Path) -> std::io::Result<StatsResponse> {
@@ -500,6 +561,25 @@ fn handle_connection<S: Read + Write>(mut stream: S, state: Arc<RwLock<DaemonSta
                 }
             }
             let _ = writeln!(stream, "{{\"done\":true,\"total\":{}}}", res.total);
+            let _ = stream.flush();
+        }
+        DaemonRequest::Idf(idf_req) => {
+            let res = {
+                let guard = state.read().unwrap();
+                idf_search_with_delta(&guard.db, Some(&guard.delta), &idf_req)
+            };
+            for hit in &res.hits {
+                if let Ok(j) = serde_json::to_string(hit) {
+                    let _ = writeln!(stream, "{j}");
+                }
+            }
+            let done = serde_json::json!({
+                "done": true,
+                "total": res.total,
+                "corpus_files": res.corpus_files,
+                "term_df": res.term_df,
+            });
+            let _ = writeln!(stream, "{done}");
             let _ = stream.flush();
         }
         DaemonRequest::Stats => {
