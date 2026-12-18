@@ -1,12 +1,16 @@
 use clap::{Parser, Subcommand};
 use lightfind::daemon::{
-    default_socket_path, query_daemon_search, query_daemon_stats, run_watch_daemon_with_options,
-    StatsResponse, WatchOptions, DEFAULT_COMPACT_COOLDOWN_SECS, DEFAULT_COMPACT_THRESHOLD,
-    DEFAULT_LIVENESS_POLL_MS,
+    default_socket_path, query_daemon_idf, query_daemon_search, query_daemon_stats,
+    run_watch_daemon_with_options, StatsResponse, WatchOptions, DEFAULT_COMPACT_COOLDOWN_SECS,
+    DEFAULT_COMPACT_THRESHOLD, DEFAULT_LIVENESS_POLL_MS,
 };
 use lightfind::delta::DEFAULT_MAX_DELTA_ENTRIES;
 use lightfind::exclude::ExcludeRules;
 use lightfind::format::MmapDatabase;
+use lightfind::idf::{
+    idf_search_database, IdfSearchHit, IdfSearchRequest, IdfSearchResponse, DEFAULT_IDF_LIMIT,
+    DEFAULT_MAX_DF_RATIO,
+};
 use lightfind::qos::{
     apply_background_qos, effective_concurrency, DEFAULT_GENTLE_CONCURRENCY,
     DEFAULT_MEMORY_BUDGET_MB,
@@ -15,7 +19,7 @@ use lightfind::query::{rank_search_hits, search_database, SearchHit, SearchReque
 use lightfind::refresh::{refresh_database_with_options, RefreshOptions};
 use lightfind::scanner::{scan_roots_to_database, ScanOptions};
 use rayon::prelude::*;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -108,6 +112,29 @@ enum Commands {
         #[arg(long = "count")]
         count: bool,
         query: Vec<String>,
+    },
+    Idf {
+        #[arg(short = 'd', long = "db", required = true)]
+        db: Vec<PathBuf>,
+        #[arg(short = 's', long = "socket")]
+        socket: Option<PathBuf>,
+        #[arg(long = "no-daemon")]
+        no_daemon: bool,
+        #[arg(short = 'n', long = "limit", default_value_t = DEFAULT_IDF_LIMIT)]
+        limit: usize,
+        #[arg(short = 'p', long = "path")]
+        match_path: bool,
+        #[arg(short = 'f', long = "files")]
+        files_only: bool,
+        #[arg(short = 'F', long = "folders")]
+        folders_only: bool,
+        #[arg(long = "scope")]
+        scope: Option<String>,
+        #[arg(long = "max-df-ratio", default_value_t = DEFAULT_MAX_DF_RATIO)]
+        max_df_ratio: f64,
+        #[arg(short = 'j', long = "json")]
+        json: bool,
+        terms: Vec<String>,
     },
     Watch {
         #[arg(short = 'd', long = "db")]
@@ -378,6 +405,92 @@ fn main() {
                     }
                 }
                 println!("{{\"done\":true,\"total\":{total}}}");
+            } else {
+                for h in &merged {
+                    println!("{}", h.path);
+                }
+            }
+        }
+        Commands::Idf {
+            db,
+            socket,
+            no_daemon,
+            limit,
+            match_path,
+            files_only,
+            folders_only,
+            scope,
+            max_df_ratio,
+            json,
+            terms,
+        } => {
+            let req = IdfSearchRequest {
+                terms,
+                files_only,
+                folders_only,
+                match_path,
+                limit,
+                scope,
+                max_df_ratio,
+            };
+
+            let responses: Vec<IdfSearchResponse> = db
+                .par_iter()
+                .filter_map(|db_path| {
+                    if !no_daemon && db.len() == 1 {
+                        let sock = socket.clone().unwrap_or_else(|| default_socket_path(db_path));
+                        if sock.exists()
+                            && let Ok(resp) = query_daemon_idf(&sock, &req)
+                        {
+                            return Some(resp);
+                        }
+                    }
+                    let opened = MmapDatabase::open(db_path).ok()?;
+                    Some(idf_search_database(&opened, &req))
+                })
+                .collect();
+
+            let mut seen = HashSet::new();
+            let mut merged: Vec<IdfSearchHit> = Vec::new();
+            let mut total = 0usize;
+            let mut corpus_files = 0usize;
+            let mut term_df: BTreeMap<String, usize> = BTreeMap::new();
+            for resp in responses {
+                total += resp.total;
+                corpus_files += resp.corpus_files;
+                for (k, v) in resp.term_df {
+                    *term_df.entry(k).or_insert(0) += v;
+                }
+                for h in resp.hits {
+                    if seen.insert(h.path.clone()) {
+                        merged.push(h);
+                    }
+                }
+            }
+            merged.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| b.matched.len().cmp(&a.matched.len()))
+                    .then_with(|| b.mtime.cmp(&a.mtime))
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            if limit > 0 && merged.len() > limit {
+                merged.truncate(limit);
+            }
+
+            if json {
+                for h in &merged {
+                    if let Ok(line) = serde_json::to_string(h) {
+                        println!("{line}");
+                    }
+                }
+                let done = serde_json::json!({
+                    "done": true,
+                    "total": total,
+                    "corpus_files": corpus_files,
+                    "term_df": term_df,
+                });
+                println!("{done}");
             } else {
                 for h in &merged {
                     println!("{}", h.path);

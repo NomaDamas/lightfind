@@ -234,7 +234,7 @@ fn parse_groups(req: &SearchRequest) -> Vec<Vec<Clause>> {
     groups
 }
 
-fn lookup_term_bitmap(db: &MmapDatabase, norm: &str) -> Option<RoaringBitmap> {
+pub(crate) fn lookup_term_bitmap(db: &MmapDatabase, norm: &str) -> Option<RoaringBitmap> {
     let grams = extract_query_grams(norm);
     if grams.is_empty() {
         return None;

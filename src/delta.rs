@@ -80,6 +80,18 @@ impl DeltaLayer {
         self.tombstones.shrink_to_fit();
     }
 
+    pub(crate) fn is_tombstoned(&self, path: &str) -> bool {
+        self.tombstones.contains_key(path)
+    }
+
+    pub(crate) fn is_upserted(&self, path: &str) -> bool {
+        self.upserts.contains_key(path)
+    }
+
+    pub(crate) fn upserted_hits(&self) -> impl Iterator<Item = &SearchHit> {
+        self.upserts.values().map(|entry| &entry.hit)
+    }
+
     fn enforce_cap(&mut self) {
         let total = self.len();
         if total <= self.max_entries {
