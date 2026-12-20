@@ -1,9 +1,9 @@
-use crate::builder::STAGING_DIR_PREFIX;
-use crate::delta::{DeltaLayer, DEFAULT_MAX_DELTA_ENTRIES};
+use crate::builder::{cleanup_orphan_staging_dirs, STAGING_DIR_PREFIX};
+use crate::delta::{delta_path_for, delta_tmp_path_for, DeltaLayer, DEFAULT_MAX_DELTA_ENTRIES};
 use crate::exclude::ExcludeRules;
 use crate::format::MmapDatabase;
 use crate::idf::{idf_search_with_delta, IdfSearchHit, IdfSearchRequest, IdfSearchResponse};
-use crate::qos::release_allocator_memory;
+use crate::qos::{is_pid_alive, release_allocator_memory};
 use crate::query::{SearchHit, SearchRequest, SearchResponse};
 use crate::rank::NodeClassTable;
 use crate::scanner::clean_path_string;
@@ -14,7 +14,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -28,11 +28,33 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 pub const DEFAULT_COMPACT_THRESHOLD: usize = 10_000;
 pub const DEFAULT_COMPACT_COOLDOWN_SECS: u64 = 1_800;
 pub const DEFAULT_LIVENESS_POLL_MS: u64 = 5_000;
+pub const DEFAULT_DELTA_FLUSH_MS: u64 = 1_000;
 pub const EAGER_CLASS_TABLE_MAX_NODES: u32 = 250_000;
 const COMPACT_REFRESH_CONCURRENCY: &str = "2";
 const COMPACT_SETTLE_WAIT: Duration = Duration::from_millis(250);
 const MIN_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
 const MAX_FAILURE_BACKOFF: Duration = Duration::from_secs(3_600);
+
+pub fn effective_compact_threshold(
+    configured: usize,
+    base_nodes: u32,
+    max_delta_entries: usize,
+) -> usize {
+    if configured == 0 {
+        return 0;
+    }
+    if configured != DEFAULT_COMPACT_THRESHOLD {
+        return configured;
+    }
+    let proportional = (base_nodes as usize) / 20;
+    let cap = max_delta_entries.saturating_mul(4) / 5;
+    let scaled = configured.max(proportional);
+    if cap > 0 {
+        scaled.min(cap).max(configured.min(max_delta_entries))
+    } else {
+        scaled
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct WatchOptions {
@@ -135,47 +157,6 @@ impl CompactionSignal {
     }
 }
 
-#[cfg(unix)]
-fn is_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    // SAFETY: Signal 0 only checks process existence without delivering a signal.
-    let rc = unsafe { kill(pid as i32, 0) };
-    if rc == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
-}
-
-#[cfg(windows)]
-fn is_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const STILL_ACTIVE: u32 = 259;
-    unsafe extern "system" {
-        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut std::ffi::c_void;
-        fn GetExitCodeProcess(process: *mut std::ffi::c_void, exit_code: *mut u32) -> i32;
-        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
-    }
-    // SAFETY: Standard Win32 process handle lifecycle with immediate CloseHandle.
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return false;
-        }
-        let mut exit_code: u32 = 0;
-        let ok = GetExitCodeProcess(handle, &mut exit_code);
-        CloseHandle(handle);
-        ok != 0 && exit_code == STILL_ACTIVE
-    }
-}
-
 fn build_classes_if_small(db: &MmapDatabase) -> Option<NodeClassTable> {
     if db.node_count() <= EAGER_CLASS_TABLE_MAX_NODES {
         Some(NodeClassTable::build(db))
@@ -203,7 +184,15 @@ fn collect_internal_paths(
 ) -> HashSet<String> {
     let mut set = HashSet::new();
     let tmp_path = db_path.with_extension("lfdb.tmp");
-    for p in [db_path, tmp_path.as_path(), socket_path] {
+    let delta_path = delta_path_for(db_path);
+    let delta_tmp_path = delta_tmp_path_for(db_path);
+    for p in [
+        db_path,
+        tmp_path.as_path(),
+        delta_path.as_path(),
+        delta_tmp_path.as_path(),
+        socket_path,
+    ] {
         set.insert(clean_path_string(p));
         set.insert(clean_path_string(&canonicalize_best_effort(p)));
     }
@@ -417,6 +406,7 @@ fn spawn_refresh_subprocess(
         .arg(db_path)
         .arg("--concurrency")
         .arg(COMPACT_REFRESH_CONCURRENCY)
+        .arg("--compact")
         .arg("--json")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -459,12 +449,24 @@ fn failure_backoff(base_cooldown: Duration, consecutive_failures: u32) -> Durati
     base.saturating_mul(mult).min(MAX_FAILURE_BACKOFF)
 }
 
+fn flush_delta_if_dirty(state: &Arc<RwLock<DaemonState>>, flushed_seq: &AtomicU64) {
+    let guard = state.read().unwrap();
+    let seq = guard.delta.current_seq();
+    if seq == flushed_seq.load(Ordering::Relaxed) {
+        return;
+    }
+    if guard.delta.save_for_database(&guard.db).is_ok() {
+        flushed_seq.store(seq, Ordering::Relaxed);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_compaction_worker(
     state: Arc<RwLock<DaemonState>>,
     signal: Arc<CompactionSignal>,
     shutdown: Arc<AtomicBool>,
     compacting: Arc<AtomicBool>,
+    flushed_seq: Arc<AtomicU64>,
     db_path: PathBuf,
     exclude_from: Option<PathBuf>,
     exclude_hidden: bool,
@@ -527,6 +529,10 @@ fn run_compaction_worker(
                 guard.db = new_db;
                 guard.classes = new_classes;
                 guard.delta.prune_up_to(start_seq);
+                let seq = guard.delta.current_seq();
+                if guard.delta.save_for_database(&guard.db).is_ok() {
+                    flushed_seq.store(seq, Ordering::Relaxed);
+                }
             }
             release_allocator_memory();
             consecutive_failures = 0;
@@ -629,9 +635,18 @@ pub fn run_watch_daemon(
 }
 
 pub fn run_watch_daemon_with_options(options: WatchOptions) -> std::io::Result<()> {
+    cleanup_orphan_staging_dirs(&options.db_path);
     let db = MmapDatabase::open(&options.db_path)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let classes = build_classes_if_small(&db);
+    let base_nodes = db.node_count();
+    let compact_threshold = effective_compact_threshold(
+        options.compact_threshold,
+        base_nodes,
+        options.max_delta_entries,
+    );
+    let loaded_delta = DeltaLayer::load_for_database(&db, options.max_delta_entries);
+    let initial_seq = loaded_delta.current_seq();
     let raw_roots: Vec<String> = db.roots().to_vec();
     let root_paths: Vec<PathBuf> = raw_roots.iter().map(PathBuf::from).collect();
     let root_variants = Arc::new(collect_root_variants(&raw_roots));
@@ -644,8 +659,9 @@ pub fn run_watch_daemon_with_options(options: WatchOptions) -> std::io::Result<(
     let state = Arc::new(RwLock::new(DaemonState {
         db,
         classes,
-        delta: DeltaLayer::with_max_entries(options.max_delta_entries),
+        delta: loaded_delta,
     }));
+    let flushed_seq = Arc::new(AtomicU64::new(initial_seq));
     release_allocator_memory();
 
     if options.socket_path.exists() {
@@ -660,15 +676,31 @@ pub fn run_watch_daemon_with_options(options: WatchOptions) -> std::io::Result<(
     let compacting = Arc::new(AtomicBool::new(false));
     let compaction_signal = Arc::new(CompactionSignal::new());
 
+    let flush_handle = std::thread::spawn({
+        let state = Arc::clone(&state);
+        let flushed_seq = Arc::clone(&flushed_seq);
+        let shutdown = Arc::clone(&shutdown);
+        move || {
+            let interval = Duration::from_millis(DEFAULT_DELTA_FLUSH_MS);
+            while !shutdown.load(Ordering::SeqCst) {
+                std::thread::sleep(interval);
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                flush_delta_if_dirty(&state, &flushed_seq);
+            }
+        }
+    });
+
     let worker_handle = std::thread::spawn({
         let state = Arc::clone(&state);
         let signal = Arc::clone(&compaction_signal);
         let shutdown = Arc::clone(&shutdown);
         let compacting = Arc::clone(&compacting);
+        let flushed_seq = Arc::clone(&flushed_seq);
         let db_path = options.db_path.clone();
         let exclude_from = options.exclude_from.clone();
         let exclude_hidden = options.exclude_hidden;
-        let compact_threshold = options.compact_threshold;
         let compact_cooldown = options.compact_cooldown;
         move || {
             run_compaction_worker(
@@ -676,6 +708,7 @@ pub fn run_watch_daemon_with_options(options: WatchOptions) -> std::io::Result<(
                 signal,
                 shutdown,
                 compacting,
+                flushed_seq,
                 db_path,
                 exclude_from,
                 exclude_hidden,
@@ -690,7 +723,7 @@ pub fn run_watch_daemon_with_options(options: WatchOptions) -> std::io::Result<(
     let watch_roots = Arc::clone(&root_variants);
     let watch_internals = Arc::clone(&internal_paths);
     let watch_signal = Arc::clone(&compaction_signal);
-    let watch_threshold = options.compact_threshold;
+    let watch_threshold = compact_threshold;
     let mut watcher: RecommendedWatcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
         if let Ok(event) = res {
             handle_fs_event(
@@ -861,6 +894,8 @@ pub fn run_watch_daemon_with_options(options: WatchOptions) -> std::io::Result<(
     }
 
     drop(watcher);
+    flush_delta_if_dirty(&state, &flushed_seq);
+    let _ = flush_handle.join();
     let _ = worker_handle.join();
     exited.store(true, Ordering::SeqCst);
     Ok(())
@@ -888,6 +923,26 @@ mod tests {
         assert!(internal.contains(&clean_path_string(&sock)));
         assert!(internal.contains(&clean_path_string(&ex)));
         assert!(internal.contains(&clean_path_string(&canonicalize_best_effort(&tmp))));
+        assert!(internal.contains(&clean_path_string(&crate::delta::delta_path_for(&db))));
+        assert!(internal.contains(&clean_path_string(&crate::delta::delta_tmp_path_for(&db))));
+    }
+
+    #[test]
+    fn effective_compact_threshold_scales_for_large_dbs_and_respects_explicit_overrides() {
+        assert_eq!(effective_compact_threshold(0, 25_000_000, 100_000), 0);
+        assert_eq!(effective_compact_threshold(4, 25_000_000, 100_000), 4);
+        assert_eq!(
+            effective_compact_threshold(DEFAULT_COMPACT_THRESHOLD, 10_000, 100_000),
+            DEFAULT_COMPACT_THRESHOLD
+        );
+        assert_eq!(
+            effective_compact_threshold(DEFAULT_COMPACT_THRESHOLD, 500_000, 100_000),
+            25_000
+        );
+        assert_eq!(
+            effective_compact_threshold(DEFAULT_COMPACT_THRESHOLD, 25_000_000, 100_000),
+            80_000
+        );
     }
 
     #[test]

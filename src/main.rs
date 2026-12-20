@@ -4,18 +4,18 @@ use lightfind::daemon::{
     run_watch_daemon_with_options, StatsResponse, WatchOptions, DEFAULT_COMPACT_COOLDOWN_SECS,
     DEFAULT_COMPACT_THRESHOLD, DEFAULT_LIVENESS_POLL_MS,
 };
-use lightfind::delta::DEFAULT_MAX_DELTA_ENTRIES;
+use lightfind::delta::{DeltaLayer, DEFAULT_MAX_DELTA_ENTRIES};
 use lightfind::exclude::ExcludeRules;
 use lightfind::format::MmapDatabase;
 use lightfind::idf::{
-    idf_search_database, IdfSearchHit, IdfSearchRequest, IdfSearchResponse, DEFAULT_IDF_LIMIT,
+    idf_search_with_delta, IdfSearchHit, IdfSearchRequest, IdfSearchResponse, DEFAULT_IDF_LIMIT,
     DEFAULT_MAX_DF_RATIO,
 };
 use lightfind::qos::{
     apply_background_qos, effective_concurrency, DEFAULT_GENTLE_CONCURRENCY,
     DEFAULT_MEMORY_BUDGET_MB,
 };
-use lightfind::query::{rank_search_hits, search_database, SearchHit, SearchRequest, SortKey};
+use lightfind::query::{rank_search_hits, SearchHit, SearchRequest, SortKey};
 use lightfind::refresh::{refresh_database_with_options, RefreshOptions};
 use lightfind::scanner::{scan_roots_to_database, ScanOptions};
 use rayon::prelude::*;
@@ -79,6 +79,8 @@ enum Commands {
         foreground: bool,
         #[arg(long = "full")]
         full: bool,
+        #[arg(long = "compact")]
+        compact: bool,
         #[arg(short = 'j', long = "json")]
         json: bool,
     },
@@ -222,6 +224,7 @@ fn main() {
                     force_full: false,
                     memory_budget_mb,
                     background: !foreground,
+                    ..Default::default()
                 };
                 if let Ok(stats) = refresh_database_with_options(&db, &excludes, &inc_opts) {
                     println!(
@@ -274,6 +277,7 @@ fn main() {
             memory_budget_mb,
             foreground,
             full,
+            compact,
             json,
         } => {
             if !foreground {
@@ -301,8 +305,10 @@ fn main() {
                 include_override: if include.is_empty() { None } else { Some(include) },
                 concurrency: effective_concurrency(concurrency),
                 force_full: full,
+                compact,
                 memory_budget_mb,
                 background: !foreground,
+                ..Default::default()
             };
             match refresh_database_with_options(&db, &excludes, &opts) {
                 Ok(stats) => {
@@ -372,7 +378,8 @@ fn main() {
                         }
                     }
                     let opened = MmapDatabase::open(db_path).ok()?;
-                    let resp = search_database(&opened, &req);
+                    let delta = DeltaLayer::load_for_database(&opened, DEFAULT_MAX_DELTA_ENTRIES);
+                    let resp = delta.search_merged(&opened, &req);
                     Some((resp.hits, resp.total))
                 })
                 .collect();
@@ -446,7 +453,12 @@ fn main() {
                         }
                     }
                     let opened = MmapDatabase::open(db_path).ok()?;
-                    Some(idf_search_database(&opened, &req))
+                    let delta = DeltaLayer::load_for_database(&opened, DEFAULT_MAX_DELTA_ENTRIES);
+                    Some(idf_search_with_delta(
+                        &opened,
+                        if delta.is_empty() { None } else { Some(&delta) },
+                        &req,
+                    ))
                 })
                 .collect();
 
@@ -544,12 +556,13 @@ fn main() {
             match MmapDatabase::open(&db) {
                 Ok(opened) => {
                     let h = opened.header();
+                    let delta = DeltaLayer::load_for_database(&opened, DEFAULT_MAX_DELTA_ENTRIES);
                     let resp = StatsResponse {
                         db: db.display().to_string(),
                         live: false,
                         files: h.file_count,
                         folders: h.folder_count,
-                        delta: 0,
+                        delta: delta.len(),
                         includes: opened.roots().to_vec(),
                     };
                     println!("{}", serde_json::to_string(&resp).unwrap());
