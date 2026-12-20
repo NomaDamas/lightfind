@@ -68,13 +68,12 @@ fn detect_total_memory_mb() -> usize {
 fn detect_total_memory_mb() -> usize {
     if let Ok(content) = std::fs::read_to_string("/proc/meminfo") {
         for line in content.lines() {
-            if let Some(rest) = line.strip_prefix("MemTotal:") {
-                if let Some(kb_str) = rest.split_whitespace().next()
-                    && let Ok(kb) = kb_str.parse::<u64>()
-                    && kb > 0
-                {
-                    return (kb / 1024) as usize;
-                }
+            if let Some(rest) = line.strip_prefix("MemTotal:")
+                && let Some(kb_str) = rest.split_whitespace().next()
+                && let Ok(kb) = kb_str.parse::<u64>()
+                && kb > 0
+            {
+                return (kb / 1024) as usize;
             }
         }
     }
