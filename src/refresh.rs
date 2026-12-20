@@ -4,10 +4,7 @@ use crate::exclude::ExcludeRules;
 use crate::format::{
     FormatError, MmapDatabase, FLAG_IS_DIR, FLAG_IS_HIDDEN, ROOT_PARENT,
 };
-use crate::qos::{
-    effective_concurrency, memory_budget_bytes, DEFAULT_GENTLE_CONCURRENCY,
-    DEFAULT_MEMORY_BUDGET_MB,
-};
+use crate::qos::{effective_concurrency_for, effective_memory_budget_mb, memory_budget_bytes};
 use crate::query::SearchHit;
 use crate::scanner::clean_path_string;
 use rayon::prelude::*;
@@ -58,12 +55,12 @@ impl Default for RefreshOptions {
     fn default() -> Self {
         Self {
             include_override: None,
-            concurrency: DEFAULT_GENTLE_CONCURRENCY,
+            concurrency: 0,
             force_full: false,
             compact: false,
             delta_min_base_nodes: DEFAULT_DELTA_REFRESH_MIN_BASE_NODES,
             delta_max_entries: DEFAULT_DELTA_REFRESH_MAX_ENTRIES,
-            memory_budget_mb: DEFAULT_MEMORY_BUDGET_MB,
+            memory_budget_mb: 0,
             background: true,
         }
     }
@@ -328,7 +325,7 @@ fn probe_unchanged(
     pool: &rayon::ThreadPool,
     options: &RefreshOptions,
 ) -> ProbeResult {
-    let concurrency = effective_concurrency(options.concurrency);
+    let concurrency = effective_concurrency_for(options.concurrency, !options.background);
     let background = options.background;
     let dirty = AtomicBool::new(false);
     let reused_dirs = AtomicUsize::new(0);
@@ -499,7 +496,7 @@ fn try_delta_refresh(
     options: &RefreshOptions,
     t0: Instant,
 ) -> Result<Option<RefreshStats>, FormatError> {
-    let concurrency = effective_concurrency(options.concurrency);
+    let concurrency = effective_concurrency_for(options.concurrency, !options.background);
     let max_entries = options.delta_max_entries;
     let overflowed = AtomicBool::new(false);
     let reused_dirs = AtomicUsize::new(0);
@@ -910,7 +907,7 @@ pub fn refresh_database(
             compact: false,
             delta_min_base_nodes: DEFAULT_DELTA_REFRESH_MIN_BASE_NODES,
             delta_max_entries: DEFAULT_DELTA_REFRESH_MAX_ENTRIES,
-            memory_budget_mb: DEFAULT_MEMORY_BUDGET_MB,
+            memory_budget_mb: 0,
             background: false,
         },
     )
@@ -933,7 +930,7 @@ pub fn refresh_database_with_options(
     let old_folder_count = existing.header().folder_count;
     let old_index = OldTreeIndex::build(&existing);
 
-    let concurrency = effective_concurrency(options.concurrency);
+    let concurrency = effective_concurrency_for(options.concurrency, !options.background);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(concurrency)
         .build()
@@ -1012,8 +1009,10 @@ pub fn refresh_database_with_options(
         }
     }
 
-    let mut builder =
-        StreamingDatabaseBuilder::new(db_path, memory_budget_bytes(options.memory_budget_mb))?;
+    let mut builder = StreamingDatabaseBuilder::new(
+        db_path,
+        memory_budget_bytes(effective_memory_budget_mb(options.memory_budget_mb)),
+    )?;
     let visited: Mutex<HashSet<DirKey>> = Mutex::new(HashSet::with_capacity(16_384));
     let reused_dirs = AtomicUsize::new(0);
     let rescanned_dirs = AtomicUsize::new(0);

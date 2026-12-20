@@ -908,3 +908,111 @@ fn watch_persists_delta_across_restart_and_cli_no_daemon_reads_persisted_delta()
     assert_eq!(compact_json["rewritten"].as_bool(), Some(true), "compact={compact_json}");
     assert!(!delta_file.exists(), ".lfdelta must be removed after compaction");
 }
+
+#[cfg(unix)]
+#[test]
+fn watch_sigterm_flushes_recent_delta_before_exit() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("sigterm-flush");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("base.txt"), "base").unwrap();
+
+    let db = dir.path().join("sigterm.lfdb");
+    let sock = dir.path().join("sigterm.sock");
+
+    let idx = Command::new(bin())
+        .args(["index", "--db", db.to_str().unwrap(), "--include", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(idx.status.success());
+
+    let mut child = Command::new(bin())
+        .args([
+            "watch",
+            "--db",
+            db.to_str().unwrap(),
+            "--socket",
+            sock.to_str().unwrap(),
+            "--compact-threshold",
+            "0",
+            "--quiet",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !sock.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(sock.exists(), "daemon socket did not appear");
+
+    fs::write(root.join("sigterm-flushed.txt"), "hello").unwrap();
+
+    let seen_deadline = Instant::now() + Duration::from_secs(5);
+    let mut seen_live = false;
+    while Instant::now() < seen_deadline {
+        let out = Command::new(bin())
+            .args([
+                "search",
+                "--db",
+                db.to_str().unwrap(),
+                "--socket",
+                sock.to_str().unwrap(),
+                "--",
+                "sigterm-flushed",
+            ])
+            .output()
+            .unwrap();
+        if String::from_utf8_lossy(&out.stdout).contains("sigterm-flushed.txt") {
+            seen_live = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(seen_live, "daemon never observed newly created file");
+
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: child.id() is a live child PID owned by this test; 15 is SIGTERM.
+    unsafe {
+        kill(child.id() as i32, 15);
+    }
+
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    let mut exit_status = None;
+    while Instant::now() < exit_deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            exit_status = Some(status);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if exit_status.is_none() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    let status = exit_status.expect("watch daemon did not exit promptly after SIGTERM");
+    assert!(status.success(), "watch daemon should exit cleanly on SIGTERM: {status}");
+    assert!(!sock.exists(), "socket should be removed on clean SIGTERM shutdown");
+
+    let cold = Command::new(bin())
+        .args([
+            "search",
+            "--db",
+            db.to_str().unwrap(),
+            "--no-daemon",
+            "--",
+            "sigterm-flushed",
+        ])
+        .output()
+        .unwrap();
+    assert!(cold.status.success());
+    assert!(
+        String::from_utf8_lossy(&cold.stdout).contains("sigterm-flushed.txt"),
+        "cold search after SIGTERM missed flushed delta: {}",
+        String::from_utf8_lossy(&cold.stdout)
+    );
+}

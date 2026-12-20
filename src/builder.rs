@@ -181,7 +181,7 @@ fn stream_copy_file<W: Write>(src: &Path, dst: &mut W, written: &mut u64) -> io:
 }
 
 fn postings_cap_for_budget(memory_budget_bytes: usize) -> usize {
-    let gram_budget = (memory_budget_bytes / 2).clamp(4 * 1024 * 1024, 128 * 1024 * 1024);
+    let gram_budget = (memory_budget_bytes / 2).clamp(4 * 1024 * 1024, 512 * 1024 * 1024);
     (gram_budget / std::mem::size_of::<Posting>()).max(MIN_POSTINGS_CAP)
 }
 

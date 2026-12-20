@@ -15,6 +15,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicI32;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -30,7 +32,7 @@ pub const DEFAULT_COMPACT_COOLDOWN_SECS: u64 = 1_800;
 pub const DEFAULT_LIVENESS_POLL_MS: u64 = 5_000;
 pub const DEFAULT_DELTA_FLUSH_MS: u64 = 1_000;
 pub const EAGER_CLASS_TABLE_MAX_NODES: u32 = 250_000;
-const COMPACT_REFRESH_CONCURRENCY: &str = "2";
+const COMPACT_REFRESH_CONCURRENCY: &str = "0";
 const COMPACT_SETTLE_WAIT: Duration = Duration::from_millis(250);
 const MIN_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
 const MAX_FAILURE_BACKOFF: Duration = Duration::from_secs(3_600);
@@ -610,6 +612,117 @@ fn handle_connection<S: Read + Write>(mut stream: S, state: Arc<RwLock<DaemonSta
 }
 
 #[cfg(unix)]
+const SIGINT: i32 = 2;
+#[cfg(unix)]
+const SIGTERM: i32 = 15;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn pipe(fds: *mut i32) -> i32;
+    fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+    fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
+    fn close(fd: i32) -> i32;
+    fn signal(sig: i32, handler: usize) -> usize;
+}
+
+#[cfg(unix)]
+static SIGNAL_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+
+#[cfg(unix)]
+extern "C" fn handle_termination_signal(_sig: i32) {
+    let fd = SIGNAL_WAKE_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte: u8 = b's';
+        // SAFETY: POSIX write on a valid pipe fd is async-signal-safe.
+        unsafe {
+            let _ = write(fd, (&byte as *const u8).cast(), 1);
+        }
+    }
+}
+
+#[cfg(unix)]
+struct UnixSignalWatcher {
+    write_fd: i32,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl UnixSignalWatcher {
+    fn install(
+        shutdown: Arc<AtomicBool>,
+        flush_signal: Arc<CompactionSignal>,
+        compaction_signal: Arc<CompactionSignal>,
+        socket_path: PathBuf,
+    ) -> Option<Self> {
+        let mut fds = [0i32; 2];
+        // SAFETY: fds is a valid 2-element array for POSIX pipe.
+        if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+        SIGNAL_WAKE_FD.store(write_fd, Ordering::SeqCst);
+        let handler_addr = handle_termination_signal as *const () as usize;
+        // SAFETY: handle_termination_signal is an async-signal-safe C function pointer.
+        unsafe {
+            signal(SIGTERM, handler_addr);
+            signal(SIGINT, handler_addr);
+        }
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 1];
+            loop {
+                // SAFETY: read_fd is owned exclusively by this thread and buf is valid for 1 byte.
+                let n = unsafe { read(read_fd, buf.as_mut_ptr().cast(), 1) };
+                if n > 0 {
+                    if buf[0] == b's' {
+                        shutdown.store(true, Ordering::SeqCst);
+                        flush_signal.notify();
+                        compaction_signal.notify();
+                        wake_listener(&socket_path);
+                    }
+                    break;
+                }
+                if n == 0 {
+                    break;
+                }
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    break;
+                }
+            }
+            // SAFETY: read_fd is closed once before thread exit.
+            unsafe {
+                let _ = close(read_fd);
+            }
+        });
+        Some(Self {
+            write_fd,
+            handle: Some(handle),
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnixSignalWatcher {
+    fn drop(&mut self) {
+        let _ = SIGNAL_WAKE_FD.compare_exchange(
+            self.write_fd,
+            -1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        let byte: u8 = b'q';
+        // SAFETY: write_fd is owned by Self until closed below.
+        unsafe {
+            let _ = write(self.write_fd, (&byte as *const u8).cast(), 1);
+            let _ = close(self.write_fd);
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(unix)]
 fn socket_identity(path: &Path) -> Option<(u64, u64)> {
     let meta = fs::metadata(path).ok()?;
     Some((meta.dev(), meta.ino()))
@@ -674,16 +787,18 @@ pub fn run_watch_daemon_with_options(options: WatchOptions) -> std::io::Result<(
     let shutdown = Arc::new(AtomicBool::new(false));
     let exited = Arc::new(AtomicBool::new(false));
     let compacting = Arc::new(AtomicBool::new(false));
+    let flush_signal = Arc::new(CompactionSignal::new());
     let compaction_signal = Arc::new(CompactionSignal::new());
 
     let flush_handle = std::thread::spawn({
         let state = Arc::clone(&state);
         let flushed_seq = Arc::clone(&flushed_seq);
         let shutdown = Arc::clone(&shutdown);
+        let flush_signal = Arc::clone(&flush_signal);
         move || {
             let interval = Duration::from_millis(DEFAULT_DELTA_FLUSH_MS);
             while !shutdown.load(Ordering::SeqCst) {
-                std::thread::sleep(interval);
+                flush_signal.wait_for_trigger(&shutdown, Some(interval));
                 if shutdown.load(Ordering::SeqCst) {
                     break;
                 }
@@ -747,10 +862,17 @@ pub fn run_watch_daemon_with_options(options: WatchOptions) -> std::io::Result<(
     {
         let listener = UnixListener::bind(&options.socket_path)?;
         let expected_socket_id = socket_identity(&options.socket_path);
+        let _signal_watcher = UnixSignalWatcher::install(
+            Arc::clone(&shutdown),
+            Arc::clone(&flush_signal),
+            Arc::clone(&compaction_signal),
+            options.socket_path.clone(),
+        );
 
         let watchdog_shutdown = Arc::clone(&shutdown);
         let watchdog_exited = Arc::clone(&exited);
         let watchdog_compacting = Arc::clone(&compacting);
+        let watchdog_flush_signal = Arc::clone(&flush_signal);
         let watchdog_signal = Arc::clone(&compaction_signal);
         let watchdog_db = options.db_path.clone();
         let watchdog_sock = options.socket_path.clone();
@@ -778,11 +900,12 @@ pub fn run_watch_daemon_with_options(options: WatchOptions) -> std::io::Result<(
 
                 if missing_db_ticks >= 2 || sock_lost || parent_dead {
                     watchdog_shutdown.store(true, Ordering::SeqCst);
+                    watchdog_flush_signal.notify();
                     watchdog_signal.notify();
                     if !sock_lost {
                         wake_listener(&watchdog_sock);
                     }
-                    std::thread::sleep(Duration::from_millis(250));
+                    std::thread::sleep(Duration::from_millis(2_000));
                     if !watchdog_exited.load(Ordering::SeqCst) {
                         std::process::exit(0);
                     }
@@ -808,7 +931,11 @@ pub fn run_watch_daemon_with_options(options: WatchOptions) -> std::io::Result<(
         }
 
         shutdown.store(true, Ordering::SeqCst);
+        flush_signal.notify();
         compaction_signal.notify();
+        drop(watcher);
+        flush_delta_if_dirty(&state, &flushed_seq);
+        drop(listener);
         if expected_socket_id.is_some()
             && socket_identity(&options.socket_path) == expected_socket_id
         {
@@ -826,6 +953,7 @@ pub fn run_watch_daemon_with_options(options: WatchOptions) -> std::io::Result<(
         let watchdog_shutdown = Arc::clone(&shutdown);
         let watchdog_exited = Arc::clone(&exited);
         let watchdog_compacting = Arc::clone(&compacting);
+        let watchdog_flush_signal = Arc::clone(&flush_signal);
         let watchdog_signal = Arc::clone(&compaction_signal);
         let watchdog_db = options.db_path.clone();
         let watchdog_sock = options.socket_path.clone();
@@ -855,9 +983,10 @@ pub fn run_watch_daemon_with_options(options: WatchOptions) -> std::io::Result<(
 
                 if missing_db_ticks >= 2 || sock_lost || parent_dead {
                     watchdog_shutdown.store(true, Ordering::SeqCst);
+                    watchdog_flush_signal.notify();
                     watchdog_signal.notify();
                     wake_listener(addr);
-                    std::thread::sleep(Duration::from_millis(250));
+                    std::thread::sleep(Duration::from_millis(2_000));
                     if !watchdog_exited.load(Ordering::SeqCst) {
                         std::process::exit(0);
                     }
@@ -884,7 +1013,11 @@ pub fn run_watch_daemon_with_options(options: WatchOptions) -> std::io::Result<(
         }
 
         shutdown.store(true, Ordering::SeqCst);
+        flush_signal.notify();
         compaction_signal.notify();
+        drop(watcher);
+        flush_delta_if_dirty(&state, &flushed_seq);
+        drop(listener);
         if fs::read_to_string(&options.socket_path)
             .map(|s| s.trim() == addr_str)
             .unwrap_or(false)
@@ -893,8 +1026,6 @@ pub fn run_watch_daemon_with_options(options: WatchOptions) -> std::io::Result<(
         }
     }
 
-    drop(watcher);
-    flush_delta_if_dirty(&state, &flushed_seq);
     let _ = flush_handle.join();
     let _ = worker_handle.join();
     exited.store(true, Ordering::SeqCst);

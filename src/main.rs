@@ -12,8 +12,7 @@ use lightfind::idf::{
     DEFAULT_MAX_DF_RATIO,
 };
 use lightfind::qos::{
-    apply_background_qos, effective_concurrency, DEFAULT_GENTLE_CONCURRENCY,
-    DEFAULT_MEMORY_BUDGET_MB,
+    apply_background_qos, effective_concurrency_for, effective_memory_budget_mb,
 };
 use lightfind::query::{rank_search_hits, SearchHit, SearchRequest, SortKey};
 use lightfind::refresh::{refresh_database_with_options, RefreshOptions};
@@ -47,9 +46,9 @@ enum Commands {
         exclude_hidden: bool,
         #[arg(long = "no-default-excludes")]
         no_default_excludes: bool,
-        #[arg(long = "concurrency", default_value_t = DEFAULT_GENTLE_CONCURRENCY)]
+        #[arg(long = "concurrency", default_value_t = 0)]
         concurrency: usize,
-        #[arg(long = "memory-budget-mb", default_value_t = DEFAULT_MEMORY_BUDGET_MB)]
+        #[arg(long = "memory-budget-mb", default_value_t = 0)]
         memory_budget_mb: usize,
         #[arg(long = "foreground")]
         foreground: bool,
@@ -71,9 +70,9 @@ enum Commands {
         exclude_hidden: bool,
         #[arg(long = "no-default-excludes")]
         no_default_excludes: bool,
-        #[arg(long = "concurrency", default_value_t = DEFAULT_GENTLE_CONCURRENCY)]
+        #[arg(long = "concurrency", default_value_t = 0)]
         concurrency: usize,
-        #[arg(long = "memory-budget-mb", default_value_t = DEFAULT_MEMORY_BUDGET_MB)]
+        #[arg(long = "memory-budget-mb", default_value_t = 0)]
         memory_budget_mb: usize,
         #[arg(long = "foreground")]
         foreground: bool,
@@ -216,13 +215,14 @@ fn main() {
                 eprintln!("lightfind index: failed to read --exclude-from: {e}");
                 std::process::exit(1);
             }
-            let threads = effective_concurrency(concurrency);
+            let threads = effective_concurrency_for(concurrency, foreground);
+            let mem_mb = effective_memory_budget_mb(memory_budget_mb);
             if !full && db.exists() {
                 let inc_opts = RefreshOptions {
                     include_override: Some(include.clone()),
                     concurrency: threads,
                     force_full: false,
-                    memory_budget_mb,
+                    memory_budget_mb: mem_mb,
                     background: !foreground,
                     ..Default::default()
                 };
@@ -244,7 +244,7 @@ fn main() {
 
             let scan_opts = ScanOptions {
                 concurrency: threads,
-                memory_budget_mb,
+                memory_budget_mb: mem_mb,
                 background: !foreground,
             };
             match scan_roots_to_database(&db, &include, &excludes, &scan_opts) {
@@ -303,10 +303,10 @@ fn main() {
             }
             let opts = RefreshOptions {
                 include_override: if include.is_empty() { None } else { Some(include) },
-                concurrency: effective_concurrency(concurrency),
+                concurrency: effective_concurrency_for(concurrency, foreground),
                 force_full: full,
                 compact,
-                memory_budget_mb,
+                memory_budget_mb: effective_memory_budget_mb(memory_budget_mb),
                 background: !foreground,
                 ..Default::default()
             };
