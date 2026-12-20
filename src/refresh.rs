@@ -1,12 +1,11 @@
-use crate::builder::StreamingDatabaseBuilder;
+use crate::builder::{cleanup_orphan_staging_dirs, StreamingDatabaseBuilder};
+use crate::delta::{DeltaLayer, DEFAULT_MAX_DELTA_ENTRIES};
 use crate::exclude::ExcludeRules;
 use crate::format::{
     FormatError, MmapDatabase, FLAG_IS_DIR, FLAG_IS_HIDDEN, ROOT_PARENT,
 };
-use crate::qos::{
-    effective_concurrency, memory_budget_bytes, DEFAULT_GENTLE_CONCURRENCY,
-    DEFAULT_MEMORY_BUDGET_MB,
-};
+use crate::qos::{effective_concurrency_for, effective_memory_budget_mb, memory_budget_bytes};
+use crate::query::SearchHit;
 use crate::scanner::clean_path_string;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -16,6 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Instant, UNIX_EPOCH};
+
+pub const DEFAULT_DELTA_REFRESH_MIN_BASE_NODES: u32 = 100_000;
+pub const DEFAULT_DELTA_REFRESH_MAX_ENTRIES: usize = DEFAULT_MAX_DELTA_ENTRIES / 2;
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -32,6 +34,8 @@ pub struct RefreshStats {
     pub reused_files: usize,
     pub scanned_files: usize,
     pub rewritten: bool,
+    #[serde(default)]
+    pub delta_entries: usize,
     pub elapsed_secs: f64,
 }
 
@@ -40,6 +44,9 @@ pub struct RefreshOptions {
     pub include_override: Option<Vec<PathBuf>>,
     pub concurrency: usize,
     pub force_full: bool,
+    pub compact: bool,
+    pub delta_min_base_nodes: u32,
+    pub delta_max_entries: usize,
     pub memory_budget_mb: usize,
     pub background: bool,
 }
@@ -48,9 +55,12 @@ impl Default for RefreshOptions {
     fn default() -> Self {
         Self {
             include_override: None,
-            concurrency: DEFAULT_GENTLE_CONCURRENCY,
+            concurrency: 0,
             force_full: false,
-            memory_budget_mb: DEFAULT_MEMORY_BUDGET_MB,
+            compact: false,
+            delta_min_base_nodes: DEFAULT_DELTA_REFRESH_MIN_BASE_NODES,
+            delta_max_entries: DEFAULT_DELTA_REFRESH_MAX_ENTRIES,
+            memory_budget_mb: 0,
             background: true,
         }
     }
@@ -315,7 +325,7 @@ fn probe_unchanged(
     pool: &rayon::ThreadPool,
     options: &RefreshOptions,
 ) -> ProbeResult {
-    let concurrency = effective_concurrency(options.concurrency);
+    let concurrency = effective_concurrency_for(options.concurrency, !options.background);
     let background = options.background;
     let dirty = AtomicBool::new(false);
     let reused_dirs = AtomicUsize::new(0);
@@ -428,6 +438,459 @@ fn probe_unchanged(
     }
 }
 
+fn name_map_key(name: &str) -> String {
+    #[cfg(windows)]
+    {
+        name.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        name.to_string()
+    }
+}
+
+struct DeltaWaveOutput {
+    sub_dirs: Vec<(PathBuf, i64, Option<u32>)>,
+    upserts: Vec<SearchHit>,
+    tombstones: Vec<String>,
+    overflowed: bool,
+}
+
+fn collect_old_subtree_tombstones(
+    existing: &MmapDatabase,
+    old_index: &OldTreeIndex,
+    dir_id: u32,
+    dir_path: &Path,
+    out: &mut Vec<String>,
+    budget: usize,
+) -> bool {
+    let mut stack: Vec<(u32, PathBuf)> = vec![(dir_id, dir_path.to_path_buf())];
+    while let Some((oid, path)) = stack.pop() {
+        let Some((start, end)) = old_index.lookup_children(oid) else {
+            return true;
+        };
+        for cid in start..end {
+            let node = existing.hot_node(cid);
+            let name = existing.name_str(node);
+            let child_path = path.join(name);
+            out.push(clean_path_string(&child_path));
+            if out.len() > budget {
+                return true;
+            }
+            if (node.flags & FLAG_IS_DIR) != 0 {
+                stack.push((cid, child_path));
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_delta_refresh(
+    existing: &MmapDatabase,
+    old_index: &OldTreeIndex,
+    root_items: &[(String, PathBuf, i64, Option<u32>)],
+    root_strings: &[String],
+    excludes: &ExcludeRules,
+    pool: &rayon::ThreadPool,
+    options: &RefreshOptions,
+    t0: Instant,
+) -> Result<Option<RefreshStats>, FormatError> {
+    let concurrency = effective_concurrency_for(options.concurrency, !options.background);
+    let max_entries = options.delta_max_entries;
+    let overflowed = AtomicBool::new(false);
+    let reused_dirs = AtomicUsize::new(0);
+    let rescanned_dirs = AtomicUsize::new(0);
+    let removed_dirs = AtomicUsize::new(0);
+    let reused_files = AtomicUsize::new(0);
+    let scanned_files = AtomicUsize::new(0);
+    let visited: Mutex<HashSet<DirKey>> = Mutex::new(HashSet::with_capacity(16_384));
+    let mut pending: Vec<(PathBuf, i64, Option<u32>)> = Vec::new();
+
+    for (_, path, mtime, old_id) in root_items {
+        let Ok(meta) = fs::metadata(path) else {
+            return Ok(None);
+        };
+        if !visited.lock().unwrap().insert(dir_key(path, &meta)) {
+            continue;
+        }
+        if meta.is_dir() {
+            pending.push((path.clone(), *mtime, *old_id));
+        }
+    }
+
+    let mut delta = DeltaLayer::with_max_entries(max_entries.saturating_add(1));
+    let batch_size = (concurrency * 16).clamp(16, 64);
+    let mut batch: Vec<(PathBuf, i64, Option<u32>)> = Vec::with_capacity(batch_size);
+    let mut processed_dirs = 0usize;
+
+    while !pending.is_empty() && !overflowed.load(Ordering::Relaxed) {
+        batch.clear();
+        let take = pending.len().min(batch_size);
+        let split_at = pending.len() - take;
+        batch.extend(pending.drain(split_at..));
+
+        let wave: Vec<DeltaWaveOutput> = pool.install(|| {
+            batch
+                .par_iter()
+                .map(|(dir_path, dir_mtime, old_dir_id)| {
+                    if overflowed.load(Ordering::Relaxed) {
+                        return DeltaWaveOutput {
+                            sub_dirs: Vec::new(),
+                            upserts: Vec::new(),
+                            tombstones: Vec::new(),
+                            overflowed: true,
+                        };
+                    }
+                    let mut sub_dirs = Vec::new();
+                    let mut upserts = Vec::new();
+                    let mut tombstones = Vec::new();
+
+                    if *dir_mtime > 0
+                        && let Some(oid) = *old_dir_id
+                        && existing.cold_meta(oid).mtime_secs == *dir_mtime
+                    {
+                        let Some((start, end)) = old_index.lookup_children(oid) else {
+                            overflowed.store(true, Ordering::Relaxed);
+                            return DeltaWaveOutput {
+                                sub_dirs,
+                                upserts,
+                                tombstones,
+                                overflowed: true,
+                            };
+                        };
+                        reused_dirs.fetch_add(1, Ordering::Relaxed);
+                        for cid in start..end {
+                            let node = existing.hot_node(cid);
+                            let name = existing.name_str(node);
+                            let child_path = dir_path.join(name);
+                            let child_str = clean_path_string(&child_path);
+                            let is_dir_flag = (node.flags & FLAG_IS_DIR) != 0;
+                            if excludes.is_excluded_with_roots(&child_str, name, root_strings) {
+                                tombstones.push(child_str);
+                                if is_dir_flag {
+                                    removed_dirs.fetch_add(1, Ordering::Relaxed);
+                                    if collect_old_subtree_tombstones(
+                                        existing,
+                                        old_index,
+                                        cid,
+                                        &child_path,
+                                        &mut tombstones,
+                                        max_entries,
+                                    ) {
+                                        overflowed.store(true, Ordering::Relaxed);
+                                        return DeltaWaveOutput {
+                                            sub_dirs,
+                                            upserts,
+                                            tombstones,
+                                            overflowed: true,
+                                        };
+                                    }
+                                }
+                                continue;
+                            }
+                            if is_dir_flag {
+                                match fs::symlink_metadata(&child_path) {
+                                    Ok(meta) => {
+                                        let reparse = is_reparse_or_symlink(&meta);
+                                        let is_dir = !reparse && meta.is_dir();
+                                        if is_dir {
+                                            if visited
+                                                .lock()
+                                                .unwrap()
+                                                .insert(dir_key(&child_path, &meta))
+                                            {
+                                                sub_dirs.push((
+                                                    child_path,
+                                                    mtime_from_meta(&meta),
+                                                    Some(cid),
+                                                ));
+                                            }
+                                        } else {
+                                            if collect_old_subtree_tombstones(
+                                                existing,
+                                                old_index,
+                                                cid,
+                                                &child_path,
+                                                &mut tombstones,
+                                                max_entries,
+                                            ) {
+                                                overflowed.store(true, Ordering::Relaxed);
+                                                return DeltaWaveOutput {
+                                                    sub_dirs,
+                                                    upserts,
+                                                    tombstones,
+                                                    overflowed: true,
+                                                };
+                                            }
+                                            scanned_files.fetch_add(1, Ordering::Relaxed);
+                                            upserts.push(SearchHit {
+                                                path: child_str,
+                                                name: name.to_string(),
+                                                kind: "file".to_string(),
+                                                size: meta.len(),
+                                                mtime: mtime_from_meta(&meta),
+                                            });
+                                        }
+                                    }
+                                    Err(_) => {
+                                        removed_dirs.fetch_add(1, Ordering::Relaxed);
+                                        tombstones.push(child_str);
+                                        if collect_old_subtree_tombstones(
+                                            existing,
+                                            old_index,
+                                            cid,
+                                            &child_path,
+                                            &mut tombstones,
+                                            max_entries,
+                                        ) {
+                                            overflowed.store(true, Ordering::Relaxed);
+                                            return DeltaWaveOutput {
+                                                sub_dirs,
+                                                upserts,
+                                                tombstones,
+                                                overflowed: true,
+                                            };
+                                        }
+                                    }
+                                }
+                            } else {
+                                reused_files.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        return DeltaWaveOutput {
+                            sub_dirs,
+                            upserts,
+                            tombstones,
+                            overflowed: false,
+                        };
+                    }
+
+                    rescanned_dirs.fetch_add(1, Ordering::Relaxed);
+                    let mut old_children: HashMap<String, (u32, bool, u64, i64, PathBuf, String)> =
+                        HashMap::new();
+                    if let Some(oid) = *old_dir_id {
+                        let Some((start, end)) = old_index.lookup_children(oid) else {
+                            overflowed.store(true, Ordering::Relaxed);
+                            return DeltaWaveOutput {
+                                sub_dirs,
+                                upserts,
+                                tombstones,
+                                overflowed: true,
+                            };
+                        };
+                        for cid in start..end {
+                            let node = existing.hot_node(cid);
+                            let name = existing.name_str(node);
+                            let meta = existing.cold_meta(cid);
+                            let child_path = dir_path.join(name);
+                            let child_str = clean_path_string(&child_path);
+                            old_children.insert(
+                                name_map_key(name),
+                                (
+                                    cid,
+                                    (node.flags & FLAG_IS_DIR) != 0,
+                                    meta.size,
+                                    meta.mtime_secs,
+                                    child_path,
+                                    child_str,
+                                ),
+                            );
+                        }
+                    }
+
+                    if let Ok(rd) = fs::read_dir(dir_path) {
+                        for item in rd.flatten() {
+                            let file_name = item.file_name();
+                            let name = file_name.to_string_lossy().into_owned();
+                            let full_path = item.path();
+                            let full_str = clean_path_string(&full_path);
+                            if excludes.is_excluded_with_roots(&full_str, &name, root_strings) {
+                                continue;
+                            }
+                            let Ok(meta) = fs::symlink_metadata(&full_path) else {
+                                continue;
+                            };
+                            let reparse = is_reparse_or_symlink(&meta);
+                            let is_dir = !reparse && meta.is_dir();
+                            let mtime = mtime_from_meta(&meta);
+                            let size = if is_dir { 0 } else { meta.len() };
+                            let prev = old_children.remove(&name_map_key(&name));
+
+                            if is_dir {
+                                if !visited.lock().unwrap().insert(dir_key(&full_path, &meta)) {
+                                    continue;
+                                }
+                                match prev {
+                                    Some((old_cid, true, _, _, _, _)) => {
+                                        sub_dirs.push((full_path, mtime, Some(old_cid)));
+                                    }
+                                    _ => {
+                                        upserts.push(SearchHit {
+                                            path: full_str,
+                                            name,
+                                            kind: "folder".to_string(),
+                                            size: 0,
+                                            mtime,
+                                        });
+                                        sub_dirs.push((full_path, mtime, None));
+                                    }
+                                }
+                            } else {
+                                match prev {
+                                    Some((_, false, old_size, old_mtime, _, _))
+                                        if old_size == size && old_mtime == mtime =>
+                                    {
+                                        reused_files.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Some((old_cid, true, _, _, old_path, _)) => {
+                                        if collect_old_subtree_tombstones(
+                                            existing,
+                                            old_index,
+                                            old_cid,
+                                            &old_path,
+                                            &mut tombstones,
+                                            max_entries,
+                                        ) {
+                                            overflowed.store(true, Ordering::Relaxed);
+                                            return DeltaWaveOutput {
+                                                sub_dirs,
+                                                upserts,
+                                                tombstones,
+                                                overflowed: true,
+                                            };
+                                        }
+                                        scanned_files.fetch_add(1, Ordering::Relaxed);
+                                        upserts.push(SearchHit {
+                                            path: full_str,
+                                            name,
+                                            kind: "file".to_string(),
+                                            size,
+                                            mtime,
+                                        });
+                                    }
+                                    _ => {
+                                        scanned_files.fetch_add(1, Ordering::Relaxed);
+                                        upserts.push(SearchHit {
+                                            path: full_str,
+                                            name,
+                                            kind: "file".to_string(),
+                                            size,
+                                            mtime,
+                                        });
+                                    }
+                                }
+                            }
+                            if upserts.len() + tombstones.len() > max_entries {
+                                overflowed.store(true, Ordering::Relaxed);
+                                return DeltaWaveOutput {
+                                    sub_dirs,
+                                    upserts,
+                                    tombstones,
+                                    overflowed: true,
+                                };
+                            }
+                        }
+                    }
+
+                    for (_, (old_cid, old_is_dir, _, _, old_path, old_str)) in old_children {
+                        tombstones.push(old_str);
+                        if old_is_dir {
+                            removed_dirs.fetch_add(1, Ordering::Relaxed);
+                            if collect_old_subtree_tombstones(
+                                existing,
+                                old_index,
+                                old_cid,
+                                &old_path,
+                                &mut tombstones,
+                                max_entries,
+                            ) {
+                                overflowed.store(true, Ordering::Relaxed);
+                                return DeltaWaveOutput {
+                                    sub_dirs,
+                                    upserts,
+                                    tombstones,
+                                    overflowed: true,
+                                };
+                            }
+                        }
+                        if upserts.len() + tombstones.len() > max_entries {
+                            overflowed.store(true, Ordering::Relaxed);
+                            return DeltaWaveOutput {
+                                sub_dirs,
+                                upserts,
+                                tombstones,
+                                overflowed: true,
+                            };
+                        }
+                    }
+
+                    DeltaWaveOutput {
+                        sub_dirs,
+                        upserts,
+                        tombstones,
+                        overflowed: false,
+                    }
+                })
+                .collect()
+        });
+
+        for out in wave {
+            if out.overflowed {
+                overflowed.store(true, Ordering::Relaxed);
+                break;
+            }
+            pending.extend(out.sub_dirs);
+            for path in out.tombstones {
+                delta.remove(&path);
+                if delta.len() > max_entries {
+                    overflowed.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+            if overflowed.load(Ordering::Relaxed) {
+                break;
+            }
+            for hit in out.upserts {
+                delta.upsert(hit);
+                if delta.len() > max_entries {
+                    overflowed.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+
+        processed_dirs += batch.len();
+        if processed_dirs >= 4096 {
+            existing.advise_dontneed();
+            processed_dirs = 0;
+        }
+        if options.background {
+            std::thread::yield_now();
+        }
+    }
+
+    if overflowed.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+
+    delta.save_for_database(existing)?;
+    let delta_entries = delta.len();
+    let header = existing.header();
+    Ok(Some(RefreshStats {
+        files: header.file_count,
+        folders: header.folder_count,
+        reused_dirs: reused_dirs.into_inner(),
+        rescanned_dirs: rescanned_dirs.into_inner(),
+        removed_dirs: removed_dirs.into_inner(),
+        reused_files: reused_files.into_inner(),
+        scanned_files: scanned_files.into_inner(),
+        rewritten: false,
+        delta_entries,
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+    }))
+}
+
 pub fn refresh_database(
     db_path: &Path,
     excludes: &ExcludeRules,
@@ -441,7 +904,10 @@ pub fn refresh_database(
             include_override: None,
             concurrency,
             force_full,
-            memory_budget_mb: DEFAULT_MEMORY_BUDGET_MB,
+            compact: false,
+            delta_min_base_nodes: DEFAULT_DELTA_REFRESH_MIN_BASE_NODES,
+            delta_max_entries: DEFAULT_DELTA_REFRESH_MAX_ENTRIES,
+            memory_budget_mb: 0,
             background: false,
         },
     )
@@ -453,6 +919,7 @@ pub fn refresh_database_with_options(
     options: &RefreshOptions,
 ) -> Result<RefreshStats, FormatError> {
     let t0 = Instant::now();
+    cleanup_orphan_staging_dirs(db_path);
     let existing = MmapDatabase::open(db_path)?;
     let old_roots_list: Vec<String> = existing.roots().to_vec();
     let target_roots: Vec<PathBuf> = match &options.include_override {
@@ -463,7 +930,7 @@ pub fn refresh_database_with_options(
     let old_folder_count = existing.header().folder_count;
     let old_index = OldTreeIndex::build(&existing);
 
-    let concurrency = effective_concurrency(options.concurrency);
+    let concurrency = effective_concurrency_for(options.concurrency, !options.background);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(concurrency)
         .build()
@@ -495,7 +962,27 @@ pub fn refresh_database_with_options(
     }
 
     let roots_match = removed_roots == 0 && same_root_set(&root_strings, &old_roots_list);
-    if !options.force_full && roots_match && !root_items.is_empty() {
+    if !options.force_full
+        && !options.compact
+        && roots_match
+        && !root_items.is_empty()
+        && existing.node_count() >= options.delta_min_base_nodes
+        && options.delta_max_entries > 0
+        && let Some(delta_stats) = try_delta_refresh(
+            &existing,
+            &old_index,
+            &root_items,
+            &root_strings,
+            excludes,
+            &pool,
+            options,
+            t0,
+        )?
+    {
+        return Ok(delta_stats);
+    }
+
+    if !options.force_full && !options.compact && roots_match && !root_items.is_empty() {
         let probe = probe_unchanged(
             &existing,
             &old_index,
@@ -506,6 +993,7 @@ pub fn refresh_database_with_options(
             options,
         );
         if probe.clean {
+            DeltaLayer::remove_for_path(db_path);
             return Ok(RefreshStats {
                 files: old_file_count,
                 folders: old_folder_count,
@@ -515,13 +1003,16 @@ pub fn refresh_database_with_options(
                 reused_files: probe.reused_files,
                 scanned_files: 0,
                 rewritten: false,
+                delta_entries: 0,
                 elapsed_secs: t0.elapsed().as_secs_f64(),
             });
         }
     }
 
-    let mut builder =
-        StreamingDatabaseBuilder::new(db_path, memory_budget_bytes(options.memory_budget_mb))?;
+    let mut builder = StreamingDatabaseBuilder::new(
+        db_path,
+        memory_budget_bytes(effective_memory_budget_mb(options.memory_budget_mb)),
+    )?;
     let visited: Mutex<HashSet<DirKey>> = Mutex::new(HashSet::with_capacity(16_384));
     let reused_dirs = AtomicUsize::new(0);
     let rescanned_dirs = AtomicUsize::new(0);
@@ -744,7 +1235,8 @@ pub fn refresh_database_with_options(
         || !roots_match
         || new_files != old_file_count
         || new_folders != old_folder_count
-        || options.force_full;
+        || options.force_full
+        || options.compact;
 
     drop(visited);
     drop(pending);
@@ -765,6 +1257,7 @@ pub fn refresh_database_with_options(
         reused_files,
         scanned_files,
         rewritten: changed,
+        delta_entries: 0,
         elapsed_secs: t0.elapsed().as_secs_f64(),
     })
 }
@@ -862,6 +1355,7 @@ mod tests {
                 force_full: false,
                 memory_budget_mb: 16,
                 background: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -879,6 +1373,7 @@ mod tests {
                 force_full: false,
                 memory_budget_mb: 16,
                 background: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -911,5 +1406,193 @@ mod tests {
         );
         assert_eq!(res.hits.len(), 1);
         assert_eq!(res.hits[0].name, ".보안계획서.pdf.icloud");
+    }
+
+    #[test]
+    fn delta_mode_refresh_persists_lfdelta_without_rewriting_base_lfdb() {
+        let dir = tempdir().unwrap();
+        let stable = dir.path().join("stable");
+        let active = dir.path().join("active");
+        let doomed = dir.path().join("doomed");
+        fs::create_dir_all(&stable).unwrap();
+        fs::create_dir_all(&active).unwrap();
+        fs::create_dir_all(&doomed).unwrap();
+        fs::write(stable.join("keep-alpha.pdf"), "a").unwrap();
+        fs::write(active.join("old-beta.txt"), "b").unwrap();
+        fs::write(doomed.join("nested-gone.txt"), "c").unwrap();
+
+        let db_path = dir.path().join("delta-refresh.lfdb");
+        let excludes = ExcludeRules::with_defaults();
+        let initial = scan_roots(&[dir.path().to_path_buf()], &excludes);
+        write_database(&db_path, &initial.roots, &initial.entries).unwrap();
+        let base_bytes_before = fs::read(&db_path).unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        fs::write(active.join("added-gamma.docx"), "g").unwrap();
+        fs::remove_file(active.join("old-beta.txt")).unwrap();
+        fs::remove_dir_all(&doomed).unwrap();
+        let fresh_sub = dir.path().join("fresh_sub");
+        fs::create_dir_all(&fresh_sub).unwrap();
+        fs::write(fresh_sub.join("new-child.md"), "m").unwrap();
+
+        let stats = refresh_database_with_options(
+            &db_path,
+            &excludes,
+            &RefreshOptions {
+                include_override: None,
+                concurrency: 2,
+                force_full: false,
+                compact: false,
+                delta_min_base_nodes: 1,
+                delta_max_entries: 1000,
+                memory_budget_mb: 16,
+                background: false,
+            },
+        )
+        .unwrap();
+
+        assert!(!stats.rewritten, "base lfdb must not be rewritten: {stats:?}");
+        assert!(stats.delta_entries >= 4, "expected persisted delta entries: {stats:?}");
+        assert_eq!(fs::read(&db_path).unwrap(), base_bytes_before);
+        assert!(crate::delta::delta_path_for(&db_path).exists());
+
+        let db = MmapDatabase::open(&db_path).unwrap();
+        let delta = crate::delta::DeltaLayer::load_for_database(
+            &db,
+            crate::delta::DEFAULT_MAX_DELTA_ENTRIES,
+        );
+        let r_added = delta.search_merged(
+            &db,
+            &SearchRequest {
+                query: "gamma".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r_added.hits.len(), 1);
+        assert_eq!(r_added.hits[0].name, "added-gamma.docx");
+
+        let r_nested_new = delta.search_merged(
+            &db,
+            &SearchRequest {
+                query: "new-child".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r_nested_new.hits.len(), 1);
+
+        let r_removed = delta.search_merged(
+            &db,
+            &SearchRequest {
+                query: "old-beta".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r_removed.hits.len(), 0);
+
+        let r_doomed = delta.search_merged(
+            &db,
+            &SearchRequest {
+                query: "nested-gone".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r_doomed.hits.len(), 0);
+
+        let r_reused = delta.search_merged(
+            &db,
+            &SearchRequest {
+                query: "keep-alpha".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r_reused.hits.len(), 1);
+    }
+
+    #[test]
+    fn delta_mode_refresh_compacts_when_budget_exceeded_or_compact_requested() {
+        let dir = tempdir().unwrap();
+        let active = dir.path().join("active");
+        fs::create_dir_all(&active).unwrap();
+        fs::write(active.join("seed.txt"), "s").unwrap();
+
+        let db_path = dir.path().join("delta-compact.lfdb");
+        let excludes = ExcludeRules::with_defaults();
+        let initial = scan_roots(&[dir.path().to_path_buf()], &excludes);
+        write_database(&db_path, &initial.roots, &initial.entries).unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        fs::write(active.join("one.txt"), "1").unwrap();
+        fs::write(active.join("two.txt"), "2").unwrap();
+        fs::write(active.join("three.txt"), "3").unwrap();
+
+        let overflowed = refresh_database_with_options(
+            &db_path,
+            &excludes,
+            &RefreshOptions {
+                include_override: None,
+                concurrency: 2,
+                force_full: false,
+                compact: false,
+                delta_min_base_nodes: 1,
+                delta_max_entries: 1,
+                memory_budget_mb: 16,
+                background: false,
+            },
+        )
+        .unwrap();
+        assert!(overflowed.rewritten);
+        assert_eq!(overflowed.delta_entries, 0);
+        assert!(!crate::delta::delta_path_for(&db_path).exists());
+
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        fs::write(active.join("four.txt"), "4").unwrap();
+
+        let delta_only = refresh_database_with_options(
+            &db_path,
+            &excludes,
+            &RefreshOptions {
+                include_override: None,
+                concurrency: 2,
+                force_full: false,
+                compact: false,
+                delta_min_base_nodes: 1,
+                delta_max_entries: 100,
+                memory_budget_mb: 16,
+                background: false,
+            },
+        )
+        .unwrap();
+        assert!(!delta_only.rewritten);
+        assert!(delta_only.delta_entries >= 1);
+        assert!(crate::delta::delta_path_for(&db_path).exists());
+
+        let compacted = refresh_database_with_options(
+            &db_path,
+            &excludes,
+            &RefreshOptions {
+                include_override: None,
+                concurrency: 2,
+                force_full: false,
+                compact: true,
+                delta_min_base_nodes: 1,
+                delta_max_entries: 100,
+                memory_budget_mb: 16,
+                background: false,
+            },
+        )
+        .unwrap();
+        assert!(compacted.rewritten);
+        assert_eq!(compacted.delta_entries, 0);
+        assert!(!crate::delta::delta_path_for(&db_path).exists());
+
+        let db = MmapDatabase::open(&db_path).unwrap();
+        let found = search_database(
+            &db,
+            &SearchRequest {
+                query: "four".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(found.hits.len(), 1);
     }
 }

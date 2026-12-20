@@ -4,9 +4,59 @@ use crate::query::{
     SearchRequest, SearchResponse,
 };
 use crate::rank::NodeClassTable;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
-pub const DEFAULT_MAX_DELTA_ENTRIES: usize = 50_000;
+pub const DEFAULT_MAX_DELTA_ENTRIES: usize = 100_000;
+pub const DELTA_FORMAT_VERSION: u32 = 1;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedDelta {
+    version: u32,
+    base_fingerprint: String,
+    upserts: Vec<SearchHit>,
+    tombstones: Vec<String>,
+}
+
+pub fn delta_path_for(db_path: &Path) -> PathBuf {
+    db_path.with_extension("lfdelta")
+}
+
+pub fn delta_tmp_path_for(db_path: &Path) -> PathBuf {
+    db_path.with_extension("lfdelta.tmp")
+}
+
+pub fn base_fingerprint(db: &MmapDatabase) -> String {
+    let h = db.header();
+    let (file_len, mtime_nanos) = fs::metadata(db.path())
+        .ok()
+        .map(|m| {
+            let ns = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (m.len(), ns)
+        })
+        .unwrap_or((0, 0));
+    format!(
+        "v1:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+        h.node_count,
+        h.file_count,
+        h.folder_count,
+        h.names_len,
+        h.grams_count,
+        h.postings_offset,
+        h.roots_offset,
+        file_len,
+        mtime_nanos
+    )
+}
 
 #[derive(Debug, Clone)]
 struct SeqHit {
@@ -78,6 +128,67 @@ impl DeltaLayer {
         self.tombstones.clear();
         self.upserts.shrink_to_fit();
         self.tombstones.shrink_to_fit();
+    }
+
+    pub fn load_for_database(db: &MmapDatabase, max_entries: usize) -> Self {
+        let mut layer = Self::with_max_entries(max_entries);
+        let path = delta_path_for(db.path());
+        let Ok(bytes) = fs::read(&path) else {
+            return layer;
+        };
+        let Ok(persisted) = serde_json::from_slice::<PersistedDelta>(&bytes) else {
+            return layer;
+        };
+        if persisted.version != DELTA_FORMAT_VERSION
+            || persisted.base_fingerprint != base_fingerprint(db)
+        {
+            return layer;
+        }
+        for path in persisted.tombstones {
+            layer.remove(&path);
+        }
+        for hit in persisted.upserts {
+            layer.upsert(hit);
+        }
+        layer
+    }
+
+    pub fn save_for_database(&self, db: &MmapDatabase) -> io::Result<()> {
+        let path = delta_path_for(db.path());
+        if self.is_empty() {
+            Self::remove_for_path(db.path());
+            return Ok(());
+        }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let persisted = PersistedDelta {
+            version: DELTA_FORMAT_VERSION,
+            base_fingerprint: base_fingerprint(db),
+            upserts: self.upserts.values().map(|e| e.hit.clone()).collect(),
+            tombstones: self.tombstones.keys().cloned().collect(),
+        };
+        let tmp = delta_tmp_path_for(db.path());
+        {
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)?;
+            let mut w = BufWriter::new(file);
+            serde_json::to_writer(&mut w, &persisted)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            w.flush()?;
+        }
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    pub fn remove_for_path(db_path: &Path) {
+        let _ = fs::remove_file(delta_path_for(db_path));
+        let _ = fs::remove_file(delta_tmp_path_for(db_path));
     }
 
     pub(crate) fn is_tombstoned(&self, path: &str) -> bool {
@@ -368,5 +479,139 @@ mod tests {
             },
         );
         assert_eq!(oldest.hits.len(), 0);
+    }
+
+    #[test]
+    fn delta_persists_to_disk_and_reloads_for_matching_base_db() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("persist.lfdb");
+        let entries = vec![
+            InputEntry {
+                parent_id: ROOT_PARENT,
+                name: "/work".to_string(),
+                is_dir: true,
+                is_hidden: false,
+                size: 0,
+                mtime_secs: 1,
+            },
+            InputEntry {
+                parent_id: 0,
+                name: "old-doc.txt".to_string(),
+                is_dir: false,
+                is_hidden: false,
+                size: 10,
+                mtime_secs: 2,
+            },
+        ];
+        write_database(&db_path, &["/work".to_string()], &entries).unwrap();
+        let db = MmapDatabase::open(&db_path).unwrap();
+
+        let mut delta = DeltaLayer::default();
+        delta.upsert(SearchHit {
+            path: "/work/new-doc.pdf".to_string(),
+            name: "new-doc.pdf".to_string(),
+            kind: "file".to_string(),
+            size: 120,
+            mtime: 300,
+        });
+        delta.remove("/work/old-doc.txt");
+        delta.save_for_database(&db).unwrap();
+        assert!(delta_path_for(&db_path).exists());
+
+        let reloaded = DeltaLayer::load_for_database(&db, DEFAULT_MAX_DELTA_ENTRIES);
+        assert_eq!(reloaded.len(), 2);
+        let res = reloaded.search_merged(
+            &db,
+            &SearchRequest {
+                query: "doc".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(res.hits.len(), 1);
+        assert_eq!(res.hits[0].name, "new-doc.pdf");
+    }
+
+    #[test]
+    fn delta_ignores_stale_persisted_file_after_base_db_rewrite_and_removes_when_empty() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("stale.lfdb");
+        let entries_v1 = vec![
+            InputEntry {
+                parent_id: ROOT_PARENT,
+                name: "/work".to_string(),
+                is_dir: true,
+                is_hidden: false,
+                size: 0,
+                mtime_secs: 1,
+            },
+            InputEntry {
+                parent_id: 0,
+                name: "a.txt".to_string(),
+                is_dir: false,
+                is_hidden: false,
+                size: 1,
+                mtime_secs: 1,
+            },
+        ];
+        write_database(&db_path, &["/work".to_string()], &entries_v1).unwrap();
+        let db1 = MmapDatabase::open(&db_path).unwrap();
+
+        let mut delta = DeltaLayer::default();
+        delta.upsert(SearchHit {
+            path: "/work/ephemeral.txt".to_string(),
+            name: "ephemeral.txt".to_string(),
+            kind: "file".to_string(),
+            size: 5,
+            mtime: 2,
+        });
+        delta.save_for_database(&db1).unwrap();
+        assert!(delta_path_for(&db_path).exists());
+
+        delta.clear();
+        delta.save_for_database(&db1).unwrap();
+        assert!(!delta_path_for(&db_path).exists());
+
+        delta.upsert(SearchHit {
+            path: "/work/stale-entry.txt".to_string(),
+            name: "stale-entry.txt".to_string(),
+            kind: "file".to_string(),
+            size: 5,
+            mtime: 2,
+        });
+        delta.save_for_database(&db1).unwrap();
+        drop(db1);
+
+        let entries_v2 = vec![
+            InputEntry {
+                parent_id: ROOT_PARENT,
+                name: "/work".to_string(),
+                is_dir: true,
+                is_hidden: false,
+                size: 0,
+                mtime_secs: 1,
+            },
+            InputEntry {
+                parent_id: 0,
+                name: "a.txt".to_string(),
+                is_dir: false,
+                is_hidden: false,
+                size: 1,
+                mtime_secs: 1,
+            },
+            InputEntry {
+                parent_id: 0,
+                name: "b.txt".to_string(),
+                is_dir: false,
+                is_hidden: false,
+                size: 2,
+                mtime_secs: 3,
+            },
+        ];
+        let delta_bytes = std::fs::read(delta_path_for(&db_path)).unwrap();
+        write_database(&db_path, &["/work".to_string()], &entries_v2).unwrap();
+        std::fs::write(delta_path_for(&db_path), delta_bytes).unwrap();
+        let db2 = MmapDatabase::open(&db_path).unwrap();
+        let reloaded = DeltaLayer::load_for_database(&db2, DEFAULT_MAX_DELTA_ENTRIES);
+        assert!(reloaded.is_empty());
     }
 }

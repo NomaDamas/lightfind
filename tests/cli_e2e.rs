@@ -761,3 +761,258 @@ fn cli_index_reuses_existing_db_incrementally_and_refresh_supports_root_updates(
         .unwrap();
     assert!(String::from_utf8_lossy(&search.stdout).contains("beta-plan.pdf"));
 }
+
+#[test]
+fn watch_persists_delta_across_restart_and_cli_no_daemon_reads_persisted_delta() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("durable");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("keep-base.txt"), "keep").unwrap();
+    fs::write(root.join("delete-me.txt"), "gone").unwrap();
+
+    let db = dir.path().join("durable.lfdb");
+    let delta_file = dir.path().join("durable.lfdelta");
+    let sock = dir.path().join("durable.sock");
+
+    let idx = Command::new(bin())
+        .args(["index", "--db", db.to_str().unwrap(), "--include", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(idx.status.success(), "{}", String::from_utf8_lossy(&idx.stderr));
+
+    let mut child1 = Command::new(bin())
+        .args([
+            "watch",
+            "--db",
+            db.to_str().unwrap(),
+            "--socket",
+            sock.to_str().unwrap(),
+            "--compact-threshold",
+            "0",
+            "--quiet",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !sock.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(sock.exists(), "daemon socket did not appear");
+
+    fs::write(root.join("live-persisted-report.pdf"), "new").unwrap();
+    fs::remove_file(root.join("delete-me.txt")).unwrap();
+
+    let flush_deadline = Instant::now() + Duration::from_secs(8);
+    let mut persisted = false;
+    while Instant::now() < flush_deadline {
+        if delta_file.exists() {
+            let content = fs::read_to_string(&delta_file).unwrap_or_default();
+            if content.contains("live-persisted-report.pdf") && content.contains("delete-me.txt") {
+                persisted = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = child1.kill();
+    let _ = child1.wait();
+    let _ = fs::remove_file(&sock);
+    assert!(persisted, "watch daemon did not persist delta mutations to .lfdelta");
+
+    let cold_search_new = Command::new(bin())
+        .args(["search", "--db", db.to_str().unwrap(), "--no-daemon", "--", "live-persisted-report"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&cold_search_new.stdout).contains("live-persisted-report.pdf"),
+        "stdout={}",
+        String::from_utf8_lossy(&cold_search_new.stdout)
+    );
+
+    let cold_search_del = Command::new(bin())
+        .args(["search", "--db", db.to_str().unwrap(), "--no-daemon", "--", "delete-me"])
+        .output()
+        .unwrap();
+    assert!(
+        !String::from_utf8_lossy(&cold_search_del.stdout).contains("delete-me.txt"),
+        "stdout={}",
+        String::from_utf8_lossy(&cold_search_del.stdout)
+    );
+
+    let cold_idf = Command::new(bin())
+        .args(["idf", "--db", db.to_str().unwrap(), "--no-daemon", "--json", "--", "persisted", "report"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&cold_idf.stdout).contains("live-persisted-report.pdf"),
+        "idf={}",
+        String::from_utf8_lossy(&cold_idf.stdout)
+    );
+
+    let cold_stats = Command::new(bin())
+        .args(["stats", "--db", db.to_str().unwrap(), "--socket", sock.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let cold_stats_json: serde_json::Value = serde_json::from_slice(&cold_stats.stdout).unwrap();
+    assert_eq!(cold_stats_json["live"].as_bool(), Some(false));
+    assert!(cold_stats_json["delta"].as_u64().unwrap_or(0) >= 2, "stats={cold_stats_json}");
+
+    let mut child2 = Command::new(bin())
+        .args([
+            "watch",
+            "--db",
+            db.to_str().unwrap(),
+            "--socket",
+            sock.to_str().unwrap(),
+            "--compact-threshold",
+            "0",
+            "--quiet",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    while !sock.exists() && Instant::now() < deadline2 {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(sock.exists(), "restarted daemon socket did not appear");
+
+    let live_stats = Command::new(bin())
+        .args(["stats", "--db", db.to_str().unwrap(), "--socket", sock.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let live_stats_json: serde_json::Value = serde_json::from_slice(&live_stats.stdout).unwrap();
+    assert_eq!(live_stats_json["live"].as_bool(), Some(true));
+    assert!(live_stats_json["delta"].as_u64().unwrap_or(0) >= 2, "live_stats={live_stats_json}");
+
+    let live_search = Command::new(bin())
+        .args(["search", "--db", db.to_str().unwrap(), "--socket", sock.to_str().unwrap(), "--", "live-persisted-report"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&live_search.stdout).contains("live-persisted-report.pdf"));
+
+    let _ = child2.kill();
+    let _ = child2.wait();
+
+    let compact = Command::new(bin())
+        .args(["refresh", "--db", db.to_str().unwrap(), "--compact", "--json"])
+        .output()
+        .unwrap();
+    assert!(compact.status.success(), "{}", String::from_utf8_lossy(&compact.stderr));
+    let compact_json: serde_json::Value = serde_json::from_slice(&compact.stdout).unwrap();
+    assert_eq!(compact_json["rewritten"].as_bool(), Some(true), "compact={compact_json}");
+    assert!(!delta_file.exists(), ".lfdelta must be removed after compaction");
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_sigterm_flushes_recent_delta_before_exit() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("sigterm-flush");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("base.txt"), "base").unwrap();
+
+    let db = dir.path().join("sigterm.lfdb");
+    let sock = dir.path().join("sigterm.sock");
+
+    let idx = Command::new(bin())
+        .args(["index", "--db", db.to_str().unwrap(), "--include", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(idx.status.success());
+
+    let mut child = Command::new(bin())
+        .args([
+            "watch",
+            "--db",
+            db.to_str().unwrap(),
+            "--socket",
+            sock.to_str().unwrap(),
+            "--compact-threshold",
+            "0",
+            "--quiet",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !sock.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(sock.exists(), "daemon socket did not appear");
+
+    fs::write(root.join("sigterm-flushed.txt"), "hello").unwrap();
+
+    let seen_deadline = Instant::now() + Duration::from_secs(5);
+    let mut seen_live = false;
+    while Instant::now() < seen_deadline {
+        let out = Command::new(bin())
+            .args([
+                "search",
+                "--db",
+                db.to_str().unwrap(),
+                "--socket",
+                sock.to_str().unwrap(),
+                "--",
+                "sigterm-flushed",
+            ])
+            .output()
+            .unwrap();
+        if String::from_utf8_lossy(&out.stdout).contains("sigterm-flushed.txt") {
+            seen_live = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(seen_live, "daemon never observed newly created file");
+
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: child.id() is a live child PID owned by this test; 15 is SIGTERM.
+    unsafe {
+        kill(child.id() as i32, 15);
+    }
+
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    let mut exit_status = None;
+    while Instant::now() < exit_deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            exit_status = Some(status);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if exit_status.is_none() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    let status = exit_status.expect("watch daemon did not exit promptly after SIGTERM");
+    assert!(status.success(), "watch daemon should exit cleanly on SIGTERM: {status}");
+    assert!(!sock.exists(), "socket should be removed on clean SIGTERM shutdown");
+
+    let cold = Command::new(bin())
+        .args([
+            "search",
+            "--db",
+            db.to_str().unwrap(),
+            "--no-daemon",
+            "--",
+            "sigterm-flushed",
+        ])
+        .output()
+        .unwrap();
+    assert!(cold.status.success());
+    assert!(
+        String::from_utf8_lossy(&cold.stdout).contains("sigterm-flushed.txt"),
+        "cold search after SIGTERM missed flushed delta: {}",
+        String::from_utf8_lossy(&cold.stdout)
+    );
+}

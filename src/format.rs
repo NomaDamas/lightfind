@@ -1,3 +1,4 @@
+use crate::delta::DeltaLayer;
 use crate::grams::{extract_grams_into, logical_name, normalize_key};
 use memmap2::Mmap;
 use roaring::RoaringBitmap;
@@ -273,6 +274,7 @@ pub fn write_database(
         header
     };
     std::fs::rename(&tmp_path, path)?;
+    DeltaLayer::remove_for_path(path);
     Ok(header)
 }
 

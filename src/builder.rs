@@ -1,9 +1,10 @@
+use crate::delta::DeltaLayer;
 use crate::format::{
     DatabaseHeader, FormatError, COLD_META_SIZE, FLAG_IS_DIR, FLAG_IS_HIDDEN, GRAM_DIR_ENTRY_SIZE,
     HEADER_SIZE, HOT_NODE_SIZE, MAGIC,
 };
 use crate::grams::{extract_grams_into, logical_name, normalize_key};
-use crate::qos::{mark_file_nocache, release_allocator_memory};
+use crate::qos::{is_pid_alive, mark_file_nocache, release_allocator_memory};
 use roaring::RoaringBitmap;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -13,6 +14,35 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const STAGING_DIR_PREFIX: &str = ".lightfind-build-";
+
+pub fn cleanup_orphan_staging_dirs(db_path: &Path) {
+    let parent = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    let current_pid = std::process::id();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name_str.strip_prefix(STAGING_DIR_PREFIX) else {
+            continue;
+        };
+        let Some(pid_part) = rest.split('-').next() else {
+            continue;
+        };
+        let Ok(pid) = pid_part.parse::<u32>() else {
+            continue;
+        };
+        if pid != current_pid && !is_pid_alive(pid) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
 
 const IO_BUF_CAPACITY: usize = 256 * 1024;
 const MERGE_READ_BUF_CAPACITY: usize = 64 * 1024;
@@ -151,7 +181,7 @@ fn stream_copy_file<W: Write>(src: &Path, dst: &mut W, written: &mut u64) -> io:
 }
 
 fn postings_cap_for_budget(memory_budget_bytes: usize) -> usize {
-    let gram_budget = (memory_budget_bytes / 2).clamp(4 * 1024 * 1024, 128 * 1024 * 1024);
+    let gram_budget = (memory_budget_bytes / 2).clamp(4 * 1024 * 1024, 512 * 1024 * 1024);
     (gram_budget / std::mem::size_of::<Posting>()).max(MIN_POSTINGS_CAP)
 }
 
@@ -166,6 +196,7 @@ impl StreamingDatabaseBuilder {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
+        cleanup_orphan_staging_dirs(db_path);
         let nonce = BUILD_NONCE.fetch_add(1, Ordering::Relaxed);
         let staging_path = parent.join(format!(
             "{STAGING_DIR_PREFIX}{}-{nonce}",
@@ -439,6 +470,7 @@ impl StreamingDatabaseBuilder {
         }
 
         fs::rename(&tmp_path, final_path)?;
+        DeltaLayer::remove_for_path(final_path);
         drop(self.staging);
         Ok(header)
     }
@@ -660,5 +692,24 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(STAGING_DIR_PREFIX))
             .collect();
         assert!(leftover.is_empty(), "staging directories should be cleaned up");
+    }
+
+    #[test]
+    fn cleanup_orphan_staging_dirs_removes_dead_pid_and_keeps_live_pid() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("idx.lfdb");
+        let dead_dir = dir.path().join(format!("{STAGING_DIR_PREFIX}99999999-0"));
+        let live_dir = dir
+            .path()
+            .join(format!("{STAGING_DIR_PREFIX}{}-0", std::process::id()));
+        fs::create_dir_all(&dead_dir).unwrap();
+        fs::create_dir_all(&live_dir).unwrap();
+        fs::write(dead_dir.join("run.bin"), "x").unwrap();
+        fs::write(live_dir.join("run.bin"), "x").unwrap();
+
+        cleanup_orphan_staging_dirs(&db);
+
+        assert!(!dead_dir.exists());
+        assert!(live_dir.exists());
     }
 }

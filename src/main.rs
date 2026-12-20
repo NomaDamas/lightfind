@@ -4,18 +4,17 @@ use lightfind::daemon::{
     run_watch_daemon_with_options, StatsResponse, WatchOptions, DEFAULT_COMPACT_COOLDOWN_SECS,
     DEFAULT_COMPACT_THRESHOLD, DEFAULT_LIVENESS_POLL_MS,
 };
-use lightfind::delta::DEFAULT_MAX_DELTA_ENTRIES;
+use lightfind::delta::{DeltaLayer, DEFAULT_MAX_DELTA_ENTRIES};
 use lightfind::exclude::ExcludeRules;
 use lightfind::format::MmapDatabase;
 use lightfind::idf::{
-    idf_search_database, IdfSearchHit, IdfSearchRequest, IdfSearchResponse, DEFAULT_IDF_LIMIT,
+    idf_search_with_delta, IdfSearchHit, IdfSearchRequest, IdfSearchResponse, DEFAULT_IDF_LIMIT,
     DEFAULT_MAX_DF_RATIO,
 };
 use lightfind::qos::{
-    apply_background_qos, effective_concurrency, DEFAULT_GENTLE_CONCURRENCY,
-    DEFAULT_MEMORY_BUDGET_MB,
+    apply_background_qos, effective_concurrency_for, effective_memory_budget_mb,
 };
-use lightfind::query::{rank_search_hits, search_database, SearchHit, SearchRequest, SortKey};
+use lightfind::query::{rank_search_hits, SearchHit, SearchRequest, SortKey};
 use lightfind::refresh::{refresh_database_with_options, RefreshOptions};
 use lightfind::scanner::{scan_roots_to_database, ScanOptions};
 use rayon::prelude::*;
@@ -47,9 +46,9 @@ enum Commands {
         exclude_hidden: bool,
         #[arg(long = "no-default-excludes")]
         no_default_excludes: bool,
-        #[arg(long = "concurrency", default_value_t = DEFAULT_GENTLE_CONCURRENCY)]
+        #[arg(long = "concurrency", default_value_t = 0)]
         concurrency: usize,
-        #[arg(long = "memory-budget-mb", default_value_t = DEFAULT_MEMORY_BUDGET_MB)]
+        #[arg(long = "memory-budget-mb", default_value_t = 0)]
         memory_budget_mb: usize,
         #[arg(long = "foreground")]
         foreground: bool,
@@ -71,14 +70,16 @@ enum Commands {
         exclude_hidden: bool,
         #[arg(long = "no-default-excludes")]
         no_default_excludes: bool,
-        #[arg(long = "concurrency", default_value_t = DEFAULT_GENTLE_CONCURRENCY)]
+        #[arg(long = "concurrency", default_value_t = 0)]
         concurrency: usize,
-        #[arg(long = "memory-budget-mb", default_value_t = DEFAULT_MEMORY_BUDGET_MB)]
+        #[arg(long = "memory-budget-mb", default_value_t = 0)]
         memory_budget_mb: usize,
         #[arg(long = "foreground")]
         foreground: bool,
         #[arg(long = "full")]
         full: bool,
+        #[arg(long = "compact")]
+        compact: bool,
         #[arg(short = 'j', long = "json")]
         json: bool,
     },
@@ -214,14 +215,16 @@ fn main() {
                 eprintln!("lightfind index: failed to read --exclude-from: {e}");
                 std::process::exit(1);
             }
-            let threads = effective_concurrency(concurrency);
+            let threads = effective_concurrency_for(concurrency, foreground);
+            let mem_mb = effective_memory_budget_mb(memory_budget_mb);
             if !full && db.exists() {
                 let inc_opts = RefreshOptions {
                     include_override: Some(include.clone()),
                     concurrency: threads,
                     force_full: false,
-                    memory_budget_mb,
+                    memory_budget_mb: mem_mb,
                     background: !foreground,
+                    ..Default::default()
                 };
                 if let Ok(stats) = refresh_database_with_options(&db, &excludes, &inc_opts) {
                     println!(
@@ -241,7 +244,7 @@ fn main() {
 
             let scan_opts = ScanOptions {
                 concurrency: threads,
-                memory_budget_mb,
+                memory_budget_mb: mem_mb,
                 background: !foreground,
             };
             match scan_roots_to_database(&db, &include, &excludes, &scan_opts) {
@@ -274,6 +277,7 @@ fn main() {
             memory_budget_mb,
             foreground,
             full,
+            compact,
             json,
         } => {
             if !foreground {
@@ -299,10 +303,12 @@ fn main() {
             }
             let opts = RefreshOptions {
                 include_override: if include.is_empty() { None } else { Some(include) },
-                concurrency: effective_concurrency(concurrency),
+                concurrency: effective_concurrency_for(concurrency, foreground),
                 force_full: full,
-                memory_budget_mb,
+                compact,
+                memory_budget_mb: effective_memory_budget_mb(memory_budget_mb),
                 background: !foreground,
+                ..Default::default()
             };
             match refresh_database_with_options(&db, &excludes, &opts) {
                 Ok(stats) => {
@@ -372,7 +378,8 @@ fn main() {
                         }
                     }
                     let opened = MmapDatabase::open(db_path).ok()?;
-                    let resp = search_database(&opened, &req);
+                    let delta = DeltaLayer::load_for_database(&opened, DEFAULT_MAX_DELTA_ENTRIES);
+                    let resp = delta.search_merged(&opened, &req);
                     Some((resp.hits, resp.total))
                 })
                 .collect();
@@ -446,7 +453,12 @@ fn main() {
                         }
                     }
                     let opened = MmapDatabase::open(db_path).ok()?;
-                    Some(idf_search_database(&opened, &req))
+                    let delta = DeltaLayer::load_for_database(&opened, DEFAULT_MAX_DELTA_ENTRIES);
+                    Some(idf_search_with_delta(
+                        &opened,
+                        if delta.is_empty() { None } else { Some(&delta) },
+                        &req,
+                    ))
                 })
                 .collect();
 
@@ -544,12 +556,13 @@ fn main() {
             match MmapDatabase::open(&db) {
                 Ok(opened) => {
                     let h = opened.header();
+                    let delta = DeltaLayer::load_for_database(&opened, DEFAULT_MAX_DELTA_ENTRIES);
                     let resp = StatsResponse {
                         db: db.display().to_string(),
                         live: false,
                         files: h.file_count,
                         folders: h.folder_count,
-                        delta: 0,
+                        delta: delta.len(),
                         includes: opened.roots().to_vec(),
                     };
                     println!("{}", serde_json::to_string(&resp).unwrap());

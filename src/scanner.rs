@@ -2,8 +2,7 @@ use crate::builder::StreamingDatabaseBuilder;
 use crate::exclude::ExcludeRules;
 use crate::format::{DatabaseHeader, FormatError, InputEntry, ROOT_PARENT};
 use crate::qos::{
-    effective_concurrency, memory_budget_bytes, DEFAULT_GENTLE_CONCURRENCY,
-    DEFAULT_MEMORY_BUDGET_MB,
+    effective_concurrency_for, effective_memory_budget_mb, memory_budget_bytes,
 };
 use rayon::prelude::*;
 use std::collections::HashSet;
@@ -33,8 +32,8 @@ pub struct ScanOptions {
 impl Default for ScanOptions {
     fn default() -> Self {
         Self {
-            concurrency: DEFAULT_GENTLE_CONCURRENCY,
-            memory_budget_mb: DEFAULT_MEMORY_BUDGET_MB,
+            concurrency: 0,
+            memory_budget_mb: 0,
             background: true,
         }
     }
@@ -214,14 +213,16 @@ pub fn scan_roots_to_database(
     excludes: &ExcludeRules,
     options: &ScanOptions,
 ) -> Result<DatabaseHeader, FormatError> {
-    let concurrency = effective_concurrency(options.concurrency);
+    let concurrency = effective_concurrency_for(options.concurrency, !options.background);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(concurrency)
         .build()
         .map_err(|e| FormatError::Io(std::io::Error::other(e.to_string())))?;
 
-    let mut builder =
-        StreamingDatabaseBuilder::new(db_path, memory_budget_bytes(options.memory_budget_mb))?;
+    let mut builder = StreamingDatabaseBuilder::new(
+        db_path,
+        memory_budget_bytes(effective_memory_budget_mb(options.memory_budget_mb)),
+    )?;
     let visited: Mutex<HashSet<DirKey>> = Mutex::new(HashSet::with_capacity(16_384));
     let mut root_strings: Vec<String> = Vec::with_capacity(roots.len());
     let mut pending: Vec<(u32, PathBuf)> = Vec::new();
