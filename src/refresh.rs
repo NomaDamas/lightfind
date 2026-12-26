@@ -4,9 +4,12 @@ use crate::exclude::ExcludeRules;
 use crate::format::{
     FormatError, MmapDatabase, FLAG_IS_DIR, FLAG_IS_HIDDEN, ROOT_PARENT,
 };
-use crate::qos::{effective_concurrency_for, effective_memory_budget_mb, memory_budget_bytes};
+use crate::qos::{
+    effective_concurrency_for, effective_memory_budget_mb, memory_budget_bytes,
+    release_allocator_memory,
+};
 use crate::query::SearchHit;
-use crate::scanner::clean_path_string;
+use crate::scanner::{clean_path_cow, clean_path_string};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -67,13 +70,22 @@ impl Default for RefreshOptions {
 }
 
 struct RefreshChild {
-    full_path: PathBuf,
+    full_path: Option<PathBuf>,
     name: String,
     is_dir: bool,
     is_hidden: bool,
     size: u64,
     mtime_secs: i64,
     old_id: Option<u32>,
+}
+
+fn dir_prefix_buffer(dir_path: &Path) -> (String, usize) {
+    let mut buf = clean_path_string(dir_path);
+    if !buf.ends_with(['/', '\\']) {
+        buf.push(std::path::MAIN_SEPARATOR);
+    }
+    let base_len = buf.len();
+    (buf, base_len)
 }
 
 struct OldTreeIndex {
@@ -199,6 +211,9 @@ impl OldTreeIndex {
         let mut cur_start = 0u32;
 
         for id in 0..n {
+            if id > 0 && (id & 0xF_FFFF) == 0 {
+                db.advise_dontneed();
+            }
             let node = db.hot_node(id);
             if node.parent_id == ROOT_PARENT {
                 if let Some(p) = cur_parent.take() {
@@ -231,7 +246,7 @@ impl OldTreeIndex {
 
         ranges.sort_unstable_by_key(|&(p, s, _)| (p, s));
         let mut non_contiguous = HashSet::new();
-        let mut deduped: Vec<(u32, u32, u32)> = Vec::with_capacity(ranges.len());
+        let mut write_idx = 0usize;
         let mut i = 0usize;
         while i < ranges.len() {
             let p = ranges[i].0;
@@ -240,16 +255,19 @@ impl OldTreeIndex {
                 j += 1;
             }
             if j == i + 1 {
-                deduped.push(ranges[i]);
+                ranges[write_idx] = ranges[i];
+                write_idx += 1;
             } else {
                 non_contiguous.insert(p);
             }
             i = j;
         }
+        ranges.truncate(write_idx);
+        ranges.shrink_to_fit();
 
         db.advise_dontneed();
         Self {
-            ranges: deduped,
+            ranges,
             non_contiguous,
             old_roots,
         }
@@ -384,19 +402,21 @@ fn probe_unchanged(
                     }
                     reused_dirs.fetch_add(1, Ordering::Relaxed);
                     let mut sub_dirs = Vec::new();
+                    let (mut child_buf, base_len) = dir_prefix_buffer(dir_path);
                     for cid in start..end {
                         if dirty.load(Ordering::Relaxed) {
                             return Vec::new();
                         }
                         let node = existing.hot_node(cid);
                         let name = existing.name_str(node);
-                        let child_path = dir_path.join(name);
-                        let child_str = clean_path_string(&child_path);
-                        if excludes.is_excluded_with_roots(&child_str, name, root_strings) {
+                        child_buf.truncate(base_len);
+                        child_buf.push_str(name);
+                        if excludes.is_excluded_with_roots(&child_buf, name, root_strings) {
                             dirty.store(true, Ordering::Relaxed);
                             return Vec::new();
                         }
                         if (node.flags & FLAG_IS_DIR) != 0 {
+                            let child_path = PathBuf::from(&child_buf);
                             match fs::symlink_metadata(&child_path) {
                                 Ok(meta) if !is_reparse_or_symlink(&meta) && meta.is_dir() => {
                                     if visited.lock().unwrap().insert(dir_key(&child_path, &meta)) {
@@ -560,15 +580,18 @@ fn try_delta_refresh(
                             };
                         };
                         reused_dirs.fetch_add(1, Ordering::Relaxed);
+                        let (mut child_buf, base_len) = dir_prefix_buffer(dir_path);
                         for cid in start..end {
                             let node = existing.hot_node(cid);
                             let name = existing.name_str(node);
-                            let child_path = dir_path.join(name);
-                            let child_str = clean_path_string(&child_path);
+                            child_buf.truncate(base_len);
+                            child_buf.push_str(name);
                             let is_dir_flag = (node.flags & FLAG_IS_DIR) != 0;
-                            if excludes.is_excluded_with_roots(&child_str, name, root_strings) {
+                            if excludes.is_excluded_with_roots(&child_buf, name, root_strings) {
+                                let child_str = child_buf.clone();
                                 tombstones.push(child_str);
                                 if is_dir_flag {
+                                    let child_path = PathBuf::from(&child_buf);
                                     removed_dirs.fetch_add(1, Ordering::Relaxed);
                                     if collect_old_subtree_tombstones(
                                         existing,
@@ -590,6 +613,7 @@ fn try_delta_refresh(
                                 continue;
                             }
                             if is_dir_flag {
+                                let child_path = PathBuf::from(&child_buf);
                                 match fs::symlink_metadata(&child_path) {
                                     Ok(meta) => {
                                         let reparse = is_reparse_or_symlink(&meta);
@@ -625,7 +649,7 @@ fn try_delta_refresh(
                                             }
                                             scanned_files.fetch_add(1, Ordering::Relaxed);
                                             upserts.push(SearchHit {
-                                                path: child_str,
+                                                path: child_buf.clone(),
                                                 name: name.to_string(),
                                                 kind: "file".to_string(),
                                                 size: meta.len(),
@@ -635,7 +659,7 @@ fn try_delta_refresh(
                                     }
                                     Err(_) => {
                                         removed_dirs.fetch_add(1, Ordering::Relaxed);
-                                        tombstones.push(child_str);
+                                        tombstones.push(child_buf.clone());
                                         if collect_old_subtree_tombstones(
                                             existing,
                                             old_index,
@@ -1069,18 +1093,20 @@ pub fn refresh_database_with_options(
                     {
                         reused_dirs.fetch_add(1, Ordering::Relaxed);
                         let mut children = Vec::with_capacity((end - start) as usize);
+                        let (mut child_buf, base_len) = dir_prefix_buffer(dir_path);
                         for cid in start..end {
                             let node = existing.hot_node(cid);
                             let name = existing.name_str(node);
-                            let child_path = dir_path.join(name);
-                            let child_str = clean_path_string(&child_path);
-                            if excludes.is_excluded_with_roots(&child_str, name, &root_strings) {
+                            child_buf.truncate(base_len);
+                            child_buf.push_str(name);
+                            if excludes.is_excluded_with_roots(&child_buf, name, &root_strings) {
                                 removed_dirs.fetch_add(1, Ordering::Relaxed);
                                 continue;
                             }
                             let is_dir_flag = (node.flags & FLAG_IS_DIR) != 0;
                             let is_hidden = (node.flags & FLAG_IS_HIDDEN) != 0;
                             if is_dir_flag {
+                                let child_path = PathBuf::from(&child_buf);
                                 match fs::symlink_metadata(&child_path) {
                                     Ok(meta) => {
                                         let reparse = is_reparse_or_symlink(&meta);
@@ -1094,7 +1120,7 @@ pub fn refresh_database_with_options(
                                                 continue;
                                             }
                                             children.push(RefreshChild {
-                                                full_path: child_path,
+                                                full_path: Some(child_path),
                                                 name: name.to_string(),
                                                 is_dir: true,
                                                 is_hidden,
@@ -1104,7 +1130,7 @@ pub fn refresh_database_with_options(
                                             });
                                         } else {
                                             children.push(RefreshChild {
-                                                full_path: child_path,
+                                                full_path: None,
                                                 name: name.to_string(),
                                                 is_dir: false,
                                                 is_hidden,
@@ -1122,7 +1148,7 @@ pub fn refresh_database_with_options(
                                 let meta = existing.cold_meta(cid);
                                 reused_files.fetch_add(1, Ordering::Relaxed);
                                 children.push(RefreshChild {
-                                    full_path: child_path,
+                                    full_path: None,
                                     name: name.to_string(),
                                     is_dir: false,
                                     is_hidden,
@@ -1158,9 +1184,15 @@ pub fn refresh_database_with_options(
                         let file_name = item.file_name();
                         let name = file_name.to_string_lossy().into_owned();
                         let full_path = item.path();
-                        let full_str = clean_path_string(&full_path);
-                        if excludes.is_excluded_with_roots(&full_str, &name, &root_strings) {
-                            continue;
+                        {
+                            let full_str = clean_path_cow(&full_path);
+                            if excludes.is_excluded_with_roots(
+                                full_str.as_ref(),
+                                &name,
+                                &root_strings,
+                            ) {
+                                continue;
+                            }
                         }
                         let meta = match fs::symlink_metadata(&full_path) {
                             Ok(m) => m,
@@ -1181,11 +1213,12 @@ pub fn refresh_database_with_options(
                             scanned_files.fetch_add(1, Ordering::Relaxed);
                             None
                         };
+                        let is_hidden = is_hidden_entry(&name, &meta);
                         children.push(RefreshChild {
-                            full_path,
-                            name: name.clone(),
+                            full_path: if is_dir { Some(full_path) } else { None },
+                            name,
                             is_dir,
-                            is_hidden: is_hidden_entry(&name, &meta),
+                            is_hidden,
                             size: if is_dir { 0 } else { meta.len() },
                             mtime_secs: mtime_from_meta(&meta),
                             old_id: matched_old_id,
@@ -1206,8 +1239,8 @@ pub fn refresh_database_with_options(
                     child.size,
                     child.mtime_secs,
                 )?;
-                if child.is_dir {
-                    pending.push((id, child.full_path, child.mtime_secs, child.old_id));
+                if let Some(dir_path) = child.full_path {
+                    pending.push((id, dir_path, child.mtime_secs, child.old_id));
                 }
             }
         }
@@ -1243,6 +1276,7 @@ pub fn refresh_database_with_options(
     drop(batch);
     drop(old_index);
     drop(existing);
+    release_allocator_memory();
 
     if changed {
         builder.finish(db_path, &root_strings)?;
