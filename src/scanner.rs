@@ -3,8 +3,10 @@ use crate::exclude::ExcludeRules;
 use crate::format::{DatabaseHeader, FormatError, InputEntry, ROOT_PARENT};
 use crate::qos::{
     effective_concurrency_for, effective_memory_budget_mb, memory_budget_bytes,
+    release_allocator_memory,
 };
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -40,7 +42,7 @@ impl Default for ScanOptions {
 }
 
 struct ScannedChild {
-    full_path: PathBuf,
+    full_path: Option<PathBuf>,
     name: String,
     is_dir: bool,
     is_hidden: bool,
@@ -96,16 +98,33 @@ fn mtime_from_meta(meta: &fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
+pub fn clean_path_cow(path: &Path) -> Cow<'_, str> {
+    match path.to_string_lossy() {
+        Cow::Borrowed(raw) => {
+            let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+            if stripped == "/" {
+                return Cow::Borrowed("/");
+            }
+            if stripped.len() == 3 && stripped.as_bytes()[1] == b':' && stripped.ends_with('\\') {
+                return Cow::Borrowed(stripped);
+            }
+            Cow::Borrowed(stripped.trim_end_matches(['/', '\\']))
+        }
+        Cow::Owned(raw) => {
+            let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+            if stripped == "/" {
+                return Cow::Borrowed("/");
+            }
+            if stripped.len() == 3 && stripped.as_bytes()[1] == b':' && stripped.ends_with('\\') {
+                return Cow::Owned(stripped.to_string());
+            }
+            Cow::Owned(stripped.trim_end_matches(['/', '\\']).to_string())
+        }
+    }
+}
+
 pub fn clean_path_string(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-    if stripped == "/" {
-        return "/".to_string();
-    }
-    if stripped.len() == 3 && stripped.as_bytes()[1] == b':' && stripped.ends_with('\\') {
-        return stripped.to_string();
-    }
-    stripped.trim_end_matches(['/', '\\']).to_string()
+    clean_path_cow(path).into_owned()
 }
 
 pub fn scan_roots(roots: &[PathBuf], excludes: &ExcludeRules) -> ScanResult {
@@ -150,9 +169,11 @@ pub fn scan_roots(roots: &[PathBuf], excludes: &ExcludeRules) -> ScanResult {
                     let file_name = item.file_name();
                     let name = file_name.to_string_lossy().into_owned();
                     let full_path = item.path();
-                    let full_str = clean_path_string(&full_path);
-                    if excludes.is_excluded_with_roots(&full_str, &name, &root_strings) {
-                        continue;
+                    {
+                        let full_str = clean_path_cow(&full_path);
+                        if excludes.is_excluded_with_roots(full_str.as_ref(), &name, &root_strings) {
+                            continue;
+                        }
                     }
                     let meta = match fs::symlink_metadata(&full_path) {
                         Ok(m) => m,
@@ -168,7 +189,7 @@ pub fn scan_roots(roots: &[PathBuf], excludes: &ExcludeRules) -> ScanResult {
                     }
                     let is_hidden = is_hidden_entry(&name, &meta);
                     children.push(ScannedChild {
-                        full_path,
+                        full_path: if is_dir { Some(full_path) } else { None },
                         name,
                         is_dir,
                         is_hidden,
@@ -194,8 +215,8 @@ pub fn scan_roots(roots: &[PathBuf], excludes: &ExcludeRules) -> ScanResult {
                     size: child.size,
                     mtime_secs: child.mtime_secs,
                 });
-                if is_dir {
-                    frontier.push((id, full_path));
+                if let Some(dir_path) = full_path {
+                    frontier.push((id, dir_path));
                 }
             }
         }
@@ -272,9 +293,15 @@ pub fn scan_roots_to_database(
                         let file_name = item.file_name();
                         let name = file_name.to_string_lossy().into_owned();
                         let full_path = item.path();
-                        let full_str = clean_path_string(&full_path);
-                        if excludes.is_excluded_with_roots(&full_str, &name, &root_strings) {
-                            continue;
+                        {
+                            let full_str = clean_path_cow(&full_path);
+                            if excludes.is_excluded_with_roots(
+                                full_str.as_ref(),
+                                &name,
+                                &root_strings,
+                            ) {
+                                continue;
+                            }
                         }
                         let meta = match fs::symlink_metadata(&full_path) {
                             Ok(m) => m,
@@ -290,7 +317,7 @@ pub fn scan_roots_to_database(
                         }
                         let is_hidden = is_hidden_entry(&name, &meta);
                         children.push(ScannedChild {
-                            full_path,
+                            full_path: if is_dir { Some(full_path) } else { None },
                             name,
                             is_dir,
                             is_hidden,
@@ -313,8 +340,8 @@ pub fn scan_roots_to_database(
                     child.size,
                     child.mtime_secs,
                 )?;
-                if child.is_dir {
-                    pending.push((id, child.full_path));
+                if let Some(dir_path) = child.full_path {
+                    pending.push((id, dir_path));
                 }
             }
         }
@@ -327,6 +354,7 @@ pub fn scan_roots_to_database(
     drop(visited);
     drop(pending);
     drop(batch);
+    release_allocator_memory();
     builder.finish(db_path, &root_strings)
 }
 

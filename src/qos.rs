@@ -148,15 +148,30 @@ pub fn allocate_resources(spec: HardwareSpec, foreground: bool) -> ResourceBudge
     let tier = classify_tier(spec);
     let cores = spec.logical_cores.max(1);
     let (concurrency, memory_budget_mb, bg_qos) = match tier {
-        MachineTier::Low => (
-            if foreground {
-                cores.clamp(1, 4)
+        MachineTier::Low => {
+            let bg_conc = if cores <= 2 || spec.total_memory_mb <= 4_096 {
+                1
             } else {
+                2
+            };
+            let fg_conc = if cores <= 2 {
                 cores.min(2)
-            },
-            128,
-            QosLevel::ThrottledBackground,
-        ),
+            } else {
+                cores.clamp(1, 4)
+            };
+            let mem_mb = if spec.total_memory_mb <= 4_096 {
+                32
+            } else if spec.total_memory_mb <= 8_192 {
+                64
+            } else {
+                128
+            };
+            (
+                if foreground { fg_conc } else { bg_conc },
+                mem_mb,
+                QosLevel::ThrottledBackground,
+            )
+        }
         MachineTier::Mid => (
             if foreground {
                 (cores * 3 / 4).clamp(4, 6).min(cores)
@@ -170,7 +185,7 @@ pub fn allocate_resources(spec: HardwareSpec, foreground: bool) -> ResourceBudge
             if foreground {
                 (cores * 3 / 4).clamp(6, 10).min(cores)
             } else {
-                (cores / 2).clamp(4, 6)
+                4
             },
             512,
             QosLevel::GentleUtility,
@@ -179,7 +194,7 @@ pub fn allocate_resources(spec: HardwareSpec, foreground: bool) -> ResourceBudge
             if foreground {
                 (cores * 3 / 4).clamp(8, 16).min(cores)
             } else {
-                (cores / 2).clamp(6, 12)
+                4
             },
             if spec.total_memory_mb >= 61_440 {
                 1024
@@ -467,11 +482,32 @@ mod tests {
         assert!(host.logical_cores >= 1);
         assert!(host.total_memory_mb >= 512);
 
+        let low_2c = allocate_resources(HardwareSpec { logical_cores: 2, total_memory_mb: 8_192 }, false);
+        assert_eq!(low_2c.tier, MachineTier::Low);
+        assert_eq!(low_2c.concurrency, 1);
+        assert_eq!(low_2c.memory_budget_mb, 64);
+        assert_eq!(low_2c.qos, QosLevel::ThrottledBackground);
+
+        let low_4gb = allocate_resources(HardwareSpec { logical_cores: 4, total_memory_mb: 4_096 }, false);
+        assert_eq!(low_4gb.tier, MachineTier::Low);
+        assert_eq!(low_4gb.concurrency, 1);
+        assert_eq!(low_4gb.memory_budget_mb, 32);
+
         let low = allocate_resources(HardwareSpec { logical_cores: 4, total_memory_mb: 8_192 }, false);
         assert_eq!(low.tier, MachineTier::Low);
         assert_eq!(low.concurrency, 2);
-        assert_eq!(low.memory_budget_mb, 128);
+        assert_eq!(low.memory_budget_mb, 64);
         assert_eq!(low.qos, QosLevel::ThrottledBackground);
+
+        let m1_8gb = allocate_resources(HardwareSpec { logical_cores: 8, total_memory_mb: 8_192 }, false);
+        assert_eq!(m1_8gb.tier, MachineTier::Low);
+        assert_eq!(m1_8gb.concurrency, 2);
+        assert_eq!(m1_8gb.memory_budget_mb, 64);
+
+        let low_16gb = allocate_resources(HardwareSpec { logical_cores: 4, total_memory_mb: 16_384 }, false);
+        assert_eq!(low_16gb.tier, MachineTier::Low);
+        assert_eq!(low_16gb.concurrency, 2);
+        assert_eq!(low_16gb.memory_budget_mb, 128);
 
         let mid = allocate_resources(HardwareSpec { logical_cores: 8, total_memory_mb: 16_384 }, false);
         assert_eq!(mid.tier, MachineTier::Mid);
@@ -481,26 +517,26 @@ mod tests {
 
         let high = allocate_resources(HardwareSpec { logical_cores: 12, total_memory_mb: 32_768 }, false);
         assert_eq!(high.tier, MachineTier::High);
-        assert_eq!(high.concurrency, 6);
+        assert_eq!(high.concurrency, 4);
         assert_eq!(high.memory_budget_mb, 512);
         assert_eq!(high.qos, QosLevel::GentleUtility);
 
         let ws16 = allocate_resources(HardwareSpec { logical_cores: 16, total_memory_mb: 65_536 }, false);
         assert_eq!(ws16.tier, MachineTier::Workstation);
-        assert_eq!(ws16.concurrency, 8);
+        assert_eq!(ws16.concurrency, 4);
         assert_eq!(ws16.memory_budget_mb, 1024);
         assert_eq!(ws16.qos, QosLevel::GentleUtility);
 
         let ws32 = allocate_resources(HardwareSpec { logical_cores: 32, total_memory_mb: 131_072 }, false);
         assert_eq!(ws32.tier, MachineTier::Workstation);
-        assert_eq!(ws32.concurrency, 12);
+        assert_eq!(ws32.concurrency, 4);
         assert_eq!(ws32.memory_budget_mb, 1024);
 
         let ws16_fg = allocate_resources(HardwareSpec { logical_cores: 16, total_memory_mb: 65_536 }, true);
         assert_eq!(ws16_fg.concurrency, 12);
         assert_eq!(ws16_fg.qos, QosLevel::Foreground);
 
-        assert!(effective_memory_budget_mb(0) >= 128);
+        assert!(effective_memory_budget_mb(0) >= 32);
         assert_eq!(effective_memory_budget_mb(64), 64);
     }
 
